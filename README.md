@@ -2,7 +2,7 @@
 
 Instant file-name search for macOS, inspired by voidtools Everything. Rust, terminal UI.
 
-**Status: phase 3** — fuzzy-search TUI (ratatui + nucleo), live index (FSEvents with
+**Status: phase 3** — fuzzy-search TUI (ratatui + nucleo-matcher), live index (FSEvents with
 event-id resume), periodic cloud rescans, `--print` mode.
 The query language, sorting and shell integration follow in phase 4.
 
@@ -48,7 +48,7 @@ Config: `~/.config/seek/config.toml` (all keys optional):
 ```toml
 roots = ["~"]                       # add "/Applications", "/Volumes/External", …
 cloud_roots = ["~/Library/CloudStorage", "~/Library/Mobile Documents/com~apple~CloudDocs"]
-exclude_names = [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash"]
+exclude_names = [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash", ".Encrypted", ".tmp"]
 exclude_paths = ["~/Library", "/System"]
 cloud_rescan_minutes = 10
 crawl_threads = 0                   # 0 = 2 × cores

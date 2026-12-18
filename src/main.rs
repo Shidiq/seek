@@ -232,6 +232,9 @@ fn bench_mode(config: &Config, snap: &Path, queries: &[String], width: u16, heig
     let index = load_or_build(config, snap)?;
     let shared = Arc::new(seek::watch::Shared::new(index));
     let mut v = seek::tui::bench(shared, queries, width, height)?;
+    if std::env::var_os("SEEK_TRACE").is_some() {
+        eprintln!("bench: peak RSS {}", mb(peak_rss()));
+    }
     anyhow::ensure!(!v.is_empty(), "no keystrokes");
     v.sort_by(f64::total_cmp);
     let pct = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];

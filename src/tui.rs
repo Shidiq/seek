@@ -1,6 +1,6 @@
-//! Interactive UI: ratatui on stderr (stdout stays free for `Ctrl-D`), nucleo matching
-//! on worker threads, index and watcher on their own threads. The UI thread only
-//! handles keys, ticks the matcher and renders.
+//! Interactive UI: ratatui on stderr (stdout stays free for `Ctrl-D`), fuzzy search on
+//! its own thread and pool, index and watcher on their own threads. The UI thread only
+//! handles keys, picks up finished results and renders.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use nucleo::Matcher;
+use nucleo_matcher::{Matcher, Utf32Str};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -25,7 +25,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::Config;
 use crate::crawl::{JwalkCrawler, build_shared};
-use crate::feed::{self, Feed};
+use crate::fuzzy::{self, Results, Searcher};
 use crate::index::{Index, flag};
 use crate::view;
 use crate::watch::{self, Engine, Options, Shared};
@@ -49,12 +49,19 @@ enum Ev {
 
 pub struct App {
     shared: Arc<Shared>,
-    pub feed: Feed,
+    searcher: Searcher,
+    /// Newest results shown.
+    pub results: Results,
+    /// Sequence number of the newest search submitted.
+    wanted: u64,
+    refreshed_at: Instant,
+    /// For highlighting matched characters of visible rows.
     matcher: Matcher,
+    char_buf: Vec<char>,
     query: String,
     /// Cursor position in chars.
     cursor: usize,
-    /// Position in the matched list (may point at a stale item; normalized on draw).
+    /// Position in the result list (may point at a deleted entry; normalized on draw).
     selected: u32,
     offset: u32,
     list_height: u32,
@@ -67,11 +74,15 @@ pub struct App {
 
 impl App {
     pub fn new(shared: Arc<Shared>, notify: Arc<dyn Fn() + Send + Sync>, building: Arc<AtomicBool>) -> App {
-        let feed = Feed::new(&shared, notify);
+        let searcher = Searcher::new(Arc::clone(&shared), notify);
         App {
             shared,
-            feed,
-            matcher: Matcher::new(feed::matcher_config()),
+            searcher,
+            results: Results::empty(),
+            wanted: 0,
+            refreshed_at: Instant::now(),
+            matcher: Matcher::new(fuzzy::matcher_config()),
+            char_buf: Vec::new(),
             query: String::new(),
             cursor: 0,
             selected: 0,
@@ -92,9 +103,60 @@ impl App {
     }
 
     fn query_changed(&mut self) {
-        self.feed.set_query(&self.query);
-        self.selected = 0;
-        self.offset = 0;
+        self.wanted = self.searcher.submit(&self.query);
+        self.refreshed_at = Instant::now();
+    }
+
+    /// Take finished results. True when the shown results changed.
+    pub fn poll(&mut self) -> bool {
+        let Some(r) = self.searcher.poll() else { return false };
+        if r.seq <= self.results.seq {
+            return false;
+        }
+        if r.query != self.results.query {
+            self.selected = 0;
+            self.offset = 0;
+        }
+        let old = std::mem::replace(&mut self.results, r);
+        self.searcher.recycle(old);
+        true
+    }
+
+    /// A newer search than the one shown is still running.
+    pub fn matching(&self) -> bool {
+        self.results.seq < self.wanted
+    }
+
+    /// Re-run the query when the index changed under the shown results (live
+    /// updates, or the first crawl streaming in). At most every `every`.
+    pub fn refresh_if_stale(&mut self, every: Duration) {
+        if self.matching() || self.refreshed_at.elapsed() < every {
+            return;
+        }
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let len = self.shared.index.read().expect("index lock").len();
+        if generation != self.results.generation || len != self.results.index_len {
+            self.query_changed();
+        }
+    }
+
+    /// Wait (tests, bench) until the newest submitted search is shown.
+    pub fn settle(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.matching() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            if let Some(r) = self.searcher.wait(self.wanted, Duration::from_millis(50)) {
+                if r.query != self.results.query {
+                    self.selected = 0;
+                    self.offset = 0;
+                }
+                let old = std::mem::replace(&mut self.results, r);
+                self.searcher.recycle(old);
+            }
+        }
+        true
     }
 
     fn byte_at(&self, char_pos: usize) -> usize {
@@ -134,28 +196,25 @@ impl App {
     }
 
     /// Entry index of the selected row, if it is still valid.
-    fn selected_entry(&self) -> Option<(u32, PathBuf, bool)> {
-        let snap = self.feed.nucleo.snapshot();
+    fn selected_entry(&mut self) -> Option<(u32, PathBuf, bool)> {
+        let idx = self.results.get(self.selected as usize)?.idx;
         let ix = self.shared.index.read().expect("index lock");
-        let item = snap.get_matched_item(self.selected)?;
-        let idx = *item.data;
-        if !feed::item_is_current(&ix, idx, &item.matcher_columns[0]) {
+        if (idx as usize) >= ix.len() || !ix.entry(idx).is_live() {
             return None;
         }
         Some((idx, PathBuf::from(ix.full_path(idx)), ix.entry(idx).is_dir()))
     }
 
-    /// Next valid matched position from `from` in direction `dir` (±1), at most `limit` steps.
-    fn valid_pos(&self, ix: &Index, from: i64, dir: i64, limit: u32) -> Option<u32> {
-        let snap = self.feed.nucleo.snapshot();
-        let n = snap.matched_item_count() as i64;
+    /// Next live result position from `from` in direction `dir` (±1), at most `limit` steps.
+    fn valid_pos(results: &mut Results, ix: &Index, from: i64, dir: i64, limit: u32) -> Option<u32> {
+        let n = results.len() as i64;
         let mut p = from;
         for _ in 0..limit {
             if p < 0 || p >= n {
                 return None;
             }
-            let item = snap.get_matched_item(p as u32)?;
-            if feed::item_is_current(ix, *item.data, &item.matcher_columns[0]) {
+            let m = results.get(p as usize)?;
+            if (m.idx as usize) < ix.len() && ix.entry(m.idx).is_live() {
                 return Some(p as u32);
             }
             p += dir;
@@ -164,11 +223,12 @@ impl App {
     }
 
     fn move_by(&mut self, delta: i64) {
-        let ix = self.shared.index.read().expect("index lock");
+        let shared = Arc::clone(&self.shared);
+        let ix = shared.index.read().expect("index lock");
         let dir = delta.signum();
         let mut pos = self.selected as i64;
         for _ in 0..delta.unsigned_abs() {
-            match self.valid_pos(&ix, pos + dir, dir, 10_000) {
+            match Self::valid_pos(&mut self.results, &ix, pos + dir, dir, 10_000) {
                 Some(p) => pos = p as i64,
                 None => break,
             }
@@ -273,15 +333,14 @@ impl App {
         self.list_height = list.height as u32;
         self.now = crate::now_unix() as i64;
 
-        let ix = self.shared.index.read().expect("index lock");
-        let snap = self.feed.nucleo.snapshot();
-        let matched = snap.matched_item_count();
-        let total = snap.item_count();
+        let shared = Arc::clone(&self.shared);
+        let ix = shared.index.read().expect("index lock");
+        let matched = self.results.len() as u32;
+        let total = if self.building.load(Ordering::Relaxed) { ix.len() } else { self.results.live };
 
         // Normalize selection onto a valid row, then scroll it into view.
-        if let Some(p) = self
-            .valid_pos(&ix, self.selected as i64, 1, 10_000)
-            .or_else(|| self.valid_pos(&ix, self.selected as i64, -1, 10_000))
+        if let Some(p) = Self::valid_pos(&mut self.results, &ix, self.selected as i64, 1, 10_000)
+            .or_else(|| Self::valid_pos(&mut self.results, &ix, self.selected as i64, -1, 10_000))
         {
             self.selected = p;
         } else {
@@ -296,10 +355,11 @@ impl App {
             rows.clear();
             let mut p = self.offset;
             while rows.len() < height && p < matched {
-                if let Some(item) = snap.get_matched_item(p)
-                    && feed::item_is_current(&ix, *item.data, &item.matcher_columns[0])
+                if let Some(m) = self.results.get(p as usize)
+                    && (m.idx as usize) < ix.len()
+                    && ix.entry(m.idx).is_live()
                 {
-                    rows.push((p, *item.data));
+                    rows.push((p, m.idx));
                 }
                 p += 1;
             }
@@ -326,18 +386,15 @@ impl App {
         f.set_cursor_position(Position { x: top.x + 2 + before.width() as u16, y: top.y });
 
         // Rows.
-        let pattern = self.feed.nucleo.pattern.column_pattern(0);
         let mut indices = Vec::new();
         let mut path_buf = Vec::with_capacity(256);
-        for (i, &(pos, idx)) in rows.iter().enumerate() {
+        for (i, &(_pos, idx)) in rows.iter().enumerate() {
             let e = *ix.entry(idx);
             let name = String::from_utf8_lossy(ix.name(idx)).into_owned();
             indices.clear();
-            if let Some(item) = snap.get_matched_item(pos) {
-                pattern.indices(item.matcher_columns[0].slice(..), &mut self.matcher, &mut indices);
-                indices.sort_unstable();
-                indices.dedup();
-            }
+            self.results.pattern.indices(Utf32Str::new(&name, &mut self.char_buf), &mut self.matcher, &mut indices);
+            indices.sort_unstable();
+            indices.dedup();
             let parent_path = if e.parent == crate::index::NONE {
                 // A root: show the folder that contains it.
                 let full = ix.full_path(idx);
@@ -347,7 +404,7 @@ impl App {
                 String::from_utf8_lossy(&path_buf).into_owned()
             };
             let parent = view::folder(&parent_path, &self.home);
-            let selected = pos == self.selected;
+            let selected = _pos == self.selected;
             let line = row_line(&RowSpec {
                 width: list.width as usize,
                 name: &name,
@@ -566,14 +623,10 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
     let mut spent = (0.0f64, 0.0f64);
     let mut breakdown = Vec::new();
     let mut busy = true;
-    let mut matching = false;
     let mut dirty = true;
     let exit = 'ui: loop {
-        // While the matcher runs, go straight back to `tick`, which itself blocks until
-        // the worker finishes (nucleo does not notify on completion of a timed-out tick).
-        let wait = if matching {
-            Duration::ZERO
-        } else if busy {
+        // Finished searches send a wake-up, so waiting here costs no latency.
+        let wait = if busy {
             Duration::from_millis(16)
         } else {
             Duration::from_millis(500)
@@ -597,21 +650,21 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
                 Ev::Redraw => {}
             }
         }
-        app.feed.maintain();
-        let t_tick = Instant::now();
-        let status = app.feed.nucleo.tick(10);
+        let t_poll = Instant::now();
+        let changed = app.poll();
+        app.refresh_if_stale(Duration::from_millis(if building.load(Ordering::Relaxed) { 200 } else { 300 }));
         let t_draw = Instant::now();
-        matching = status.running;
-        if dirty || status.changed || busy {
+        let matching = app.matching();
+        if dirty || changed || building.load(Ordering::Relaxed) {
             draw(&mut term, &mut app)?;
             dirty = false;
         }
         if key_at.is_some() {
-            spent.0 += (t_draw - t_tick).as_secs_f64() * 1e3;
+            spent.0 += (t_draw - t_poll).as_secs_f64() * 1e3;
             spent.1 += t_draw.elapsed().as_secs_f64() * 1e3;
         }
         if let Some(t) = key_at
-            && !status.running
+            && !matching
         {
             if trace {
                 latencies.push(t.elapsed().as_secs_f64() * 1e3);
@@ -620,7 +673,7 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
             spent = (0.0, 0.0);
             key_at = None;
         }
-        busy = status.running || key_at.is_some() || building.load(Ordering::Relaxed) || app.message.is_some();
+        busy = matching || key_at.is_some() || building.load(Ordering::Relaxed) || app.message.is_some();
         if app.message.as_ref().is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(5)) {
             app.message = None;
         }
@@ -633,7 +686,7 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
     drop(_guard);
     if std::env::var("SEEK_TRACE").is_ok_and(|v| v == "v") {
         let b: Vec<String> = breakdown.iter().map(|(m, d)| format!("{m:.0}+{d:.0}")).collect();
-        eprintln!("seek: matcher+draw ms: {}", b.join(" "));
+        eprintln!("seek: poll+draw ms: {}", b.join(" "));
     }
     Ok(Session { exit, engine, latencies })
 }
@@ -688,30 +741,22 @@ fn run_quiet(cmd: &mut Command) -> Result<()> {
 }
 
 /// Headless keystroke benchmark: type each query one character at a time, wait for
-/// the matcher, render into an off-screen buffer. Returns per-keystroke ms.
+/// the search, render into an off-screen buffer. Returns per-keystroke ms.
 pub fn bench(shared: Arc<Shared>, queries: &[String], width: u16, height: u16) -> Result<Vec<f64>> {
     let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
-    let live = shared.index.read().expect("index lock").counts().live as u32;
-    let t = Instant::now();
-    while app.feed.nucleo.snapshot().item_count() < live {
-        app.feed.nucleo.tick(10);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    eprintln!("bench: {live} items injected in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
     let mut out = Vec::new();
     for q in queries {
         app.set_query("");
-        while app.feed.nucleo.tick(10).running {}
+        app.settle(Duration::from_secs(10));
         for c in q.chars() {
             let t0 = Instant::now();
             app.insert(c);
-            while app.feed.nucleo.tick(10).running {}
+            app.settle(Duration::from_secs(10));
             term.draw(|f| app.draw(f))?;
             out.push(t0.elapsed().as_secs_f64() * 1e3);
         }
-        let shown = app.feed.nucleo.snapshot().matched_item_count();
-        eprintln!("bench: {q:?} → {shown} matches");
+        eprintln!("bench: {q:?} → {} matches ({:.1} ms search)", app.results.len(), app.results.elapsed.as_secs_f64() * 1e3);
     }
     Ok(out)
 }
@@ -734,14 +779,10 @@ mod tests {
             let m = if p.ends_with('/') { dir } else { Meta { size: 10, mtime: 1_700_000_000, ..Default::default() } };
             ix.upsert_path(&Path::new("/r").join(p.trim_end_matches('/')), &m).unwrap();
         }
-        let n = ix.counts().live as u32;
         let shared = Arc::new(Shared::new(ix));
         let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
-        let t = Instant::now();
-        while app.feed.nucleo.snapshot().item_count() < n && t.elapsed() < Duration::from_secs(5) {
-            app.feed.nucleo.tick(10);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        app.set_query("");
+        assert!(app.settle(Duration::from_secs(5)));
         (app, shared)
     }
 
@@ -749,7 +790,7 @@ mod tests {
         for c in s.chars() {
             assert!(app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE)).is_none());
         }
-        while app.feed.nucleo.tick(10).running {}
+        assert!(app.settle(Duration::from_secs(5)));
     }
 
     fn screen(app: &mut App) -> String {
@@ -795,7 +836,7 @@ mod tests {
         // Ctrl-D on a folder gives the folder itself.
         app.on_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_str(&mut app, "a");
-        while app.feed.nucleo.tick(10).running {}
+        assert!(app.settle(Duration::from_secs(5)));
         let _ = screen(&mut app);
         let first = app.selected_entry().unwrap();
         let want = if first.2 { first.1.clone() } else { first.1.parent().unwrap().to_path_buf() };

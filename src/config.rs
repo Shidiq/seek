@@ -34,7 +34,9 @@ impl Default for Config {
                 "~/Library/CloudStorage".into(),
                 "~/Library/Mobile Documents/com~apple~CloudDocs".into(),
             ],
-            exclude_names: [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash"]
+            // `.Encrypted` and `.tmp` are Google Drive for desktop internals: staging
+            // files and duplicates of folders already under "My Drive".
+            exclude_names: [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash", ".Encrypted", ".tmp"]
                 .map(String::from)
                 .to_vec(),
             exclude_paths: vec!["~/Library".into(), "/System".into()],
