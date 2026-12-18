@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::{Config, Rules};
-use crate::crawl::{Crawler, JwalkCrawler, build_index};
+use crate::crawl::{self, Crawler, build_index};
 use crate::fsevents::{self, Event, Stream, flag as ev};
 use crate::index::{Index, Meta, flag};
 use crate::snapshot;
@@ -59,8 +59,8 @@ pub fn load_or_build(
         Ok(ix) => return Ok((ix, Origin::Snapshot)),
         Err(why) => why,
     };
-    let crawler = JwalkCrawler::new(config.crawl_threads);
-    let (index, _) = build_index(config, &crawler, progress);
+    let crawler = crawl::make(config, None);
+    let (index, _) = build_index(config, crawler.as_ref(), progress);
     snapshot::save(&index, snap)?;
     Ok((index, Origin::Built(reason)))
 }
@@ -207,8 +207,8 @@ impl Engine {
             snapshot: opts.snapshot.clone(),
             replay: Arc::clone(&replay),
             log: opts.log_changes,
-            serial: JwalkCrawler::new(1),
-            parallel: JwalkCrawler::new(config.crawl_threads),
+            serial: crawl::make(config, Some(1)),
+            parallel: crawl::make(config, None),
         };
         let applier = std::thread::Builder::new()
             .name("seek-applier".into())
@@ -356,8 +356,8 @@ struct Applier {
     snapshot: Option<PathBuf>,
     replay: Replay,
     log: bool,
-    serial: JwalkCrawler,
-    parallel: JwalkCrawler,
+    serial: Box<dyn Crawler>,
+    parallel: Box<dyn Crawler>,
 }
 
 /// What reconciling one event path did.
@@ -489,7 +489,11 @@ impl Applier {
         // Crawl without holding the lock; readers keep working meanwhile.
         let mut fresh = Index::new();
         let froot = fresh.add_root(&path, &meta, false);
-        let crawler: &dyn Crawler = if big { &self.parallel } else { &self.serial };
+        let crawler: &dyn Crawler = if big {
+            self.parallel.as_ref()
+        } else {
+            self.serial.as_ref()
+        };
         let report = crawler.crawl(&path, froot, &self.rules, &mut fresh);
 
         let mut ix = self.shared.index.write().expect("index lock");

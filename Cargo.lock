@@ -1629,6 +1629,7 @@ dependencies = [
  "clap",
  "core-foundation",
  "core-foundation-sys",
+ "crossbeam-channel",
  "crossterm",
  "ctrlc",
  "dirs",

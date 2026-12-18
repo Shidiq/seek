@@ -146,7 +146,8 @@ exclude_names = [".git", "node_modules", ".venv", "__pycache__", "target", ".Tra
 # inside it are indexed because they are listed above.
 exclude_paths = ["~/Library", "/System"]
 
-crawl_threads = 0             # 0 = 2 × cores
+crawler = "bulk"              # "bulk" (getattrlistbulk) or "jwalk" (readdir + lstat)
+crawl_threads = 0             # 0 = automatic (bulk: performance cores; jwalk: 2 × cores)
 ```
 
 Changing `roots`, `cloud_roots` or the exclusions rebuilds the index on the next start.
@@ -169,9 +170,11 @@ The snapshot lives in `~/Library/Caches/seek/index.rkyv`. Deleting it forces a r
 - **Index.** One 32-byte record per file or folder (parent, first child, next sibling,
   name id, size, mtime, flags) and one de-duplicated buffer of names. Full paths are
   rebuilt on demand.
-- **Crawl.** Parallel directory walk with `lstat` per entry, never reading file
-  contents. Placeholders are recognised by the `SF_DATALESS` flag. Folders that return
-  `EPERM` are skipped and counted.
+- **Crawl.** `getattrlistbulk(2)` on worker threads: each call returns a batch of
+  entries with name, type, mtime, flags and size, so there is no `lstat` per file. Only
+  folders are opened, never files. Placeholders are recognised by the `SF_DATALESS`
+  flag. Folders that return `EPERM` are skipped and counted. `crawler = "jwalk"`
+  switches to a readdir + `lstat` walk, which gives the same index more slowly.
 - **Snapshot.** The index is saved with rkyv and loaded through mmap, together with the
   FSEvents event id it covers.
 - **Live updates.** On start, FSEvents replays every change after the saved event id
@@ -191,7 +194,7 @@ MacBook Pro M5 (10 cores), APFS, measured with the release build.
 
 | | Result |
 |---|---|
-| First index of `$HOME` (590k entries) | 1.8–2.1 s (`fd -HI` over the same folders: 0.9 s; see below) |
+| First index of `$HOME` (590k entries) | 0.9 s (`fd . ~`: 1.5 s; `fd -HI` over the same folders, names only: 0.55 s) |
 | Start to first result (load snapshot, replay FSEvents, search) | ~16 ms |
 | Keystroke to rendered results, real terminal, p95 | 14 ms at 590k entries · 24 ms at 1.69M |
 | New file visible in the index | ~100 ms after it is written |
@@ -199,9 +202,8 @@ MacBook Pro M5 (10 cores), APFS, measured with the release build.
 | Memory with the UI open | 45–66 MB at 590k entries · ~165 MB at 1.69M |
 | Snapshot size | ~40 bytes per entry (23 MB for 590k) |
 
-The crawl `lstat`s every entry (for size, date and the cloud flag); `fd` only reads
-directory listings. Without `lstat` the crawl takes 1.0 s. A `getattrlistbulk(2)`
-crawler would get the same attributes in bulk; the `Crawler` trait is the seam for it.
+`fd` reads only names; seek also gets size, date and the cloud flag for every entry.
+The readdir + `lstat` crawler (`crawler = "jwalk"`) takes 1.7–1.9 s for the same index.
 
 `seek bench QUERY…` (hidden) replays typing headlessly and prints latency percentiles;
 `SEEK_TRACE=1 seek` prints the real keystroke-to-render latencies on exit.

@@ -24,6 +24,8 @@ pub struct Config {
     pub cloud_rescan_minutes: u64,
     /// Crawler threads. 0 = automatic.
     pub crawl_threads: usize,
+    /// Crawl backend: "bulk" (getattrlistbulk, default) or "jwalk" (readdir + lstat).
+    pub crawler: String,
 }
 
 impl Default for Config {
@@ -51,6 +53,7 @@ impl Default for Config {
             exclude_paths: vec!["~/Library".into(), "/System".into()],
             cloud_rescan_minutes: 10,
             crawl_threads: 0,
+            crawler: "bulk".into(),
         }
     }
 }

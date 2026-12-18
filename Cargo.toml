@@ -8,6 +8,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
+crossbeam-channel = "0.5.17"
 crossterm = "0.29.0"
 ctrlc = "3.5.4"
 dirs = "7.0.0"

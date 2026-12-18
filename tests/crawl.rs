@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
+use seek::bulk::BulkCrawler;
 use seek::config::{Config, Rules};
 use seek::crawl::{Crawler, JwalkCrawler, build_index};
 use seek::index::{Index, Meta, flag};
@@ -33,7 +34,15 @@ fn tree(root: &Path) {
     std::os::unix::fs::symlink(root.join("a"), root.join("link-to-a")).unwrap();
 }
 
-fn crawl(root: &Path, rules: Rules) -> (Index, seek::crawl::CrawlReport) {
+fn crawlers() -> Vec<(&'static str, Box<dyn Crawler>)> {
+    vec![
+        ("jwalk", Box::new(JwalkCrawler::new(4))),
+        ("bulk", Box::new(BulkCrawler::new(4))),
+        ("bulk-1", Box::new(BulkCrawler::new(1))),
+    ]
+}
+
+fn crawl_with(c: &dyn Crawler, root: &Path, rules: Rules) -> (Index, seek::crawl::CrawlReport) {
     let mut ix = Index::new();
     let r = ix.add_root(
         root,
@@ -43,58 +52,103 @@ fn crawl(root: &Path, rules: Rules) -> (Index, seek::crawl::CrawlReport) {
         },
         false,
     );
-    let rep = JwalkCrawler::new(4).crawl(root, r, &Arc::new(rules), &mut ix);
+    let rep = c.crawl(root, r, &Arc::new(rules), &mut ix);
     (ix, rep)
+}
+
+/// Every live entry as (path, is_dir, symlink, size, mtime), sorted.
+fn summary(ix: &Index) -> Vec<(String, u32, u64, u32)> {
+    let mut v: Vec<_> = (0..ix.len() as u32)
+        .filter(|&i| ix.entry(i).is_live())
+        .map(|i| {
+            let e = ix.entry(i);
+            let size = if e.flags & flag::SYMLINK != 0 {
+                0
+            } else {
+                e.size
+            };
+            (ix.full_path(i), e.flags, size, e.mtime)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn crawlers_agree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    tree(&root);
+    let mut out = crawlers().into_iter().map(|(n, c)| {
+        (
+            n,
+            summary(&crawl_with(c.as_ref(), &root, Config::default().rules()).0),
+        )
+    });
+    let (_, first) = out.next().unwrap();
+    for (name, other) in out {
+        assert_eq!(first, other, "{name} differs from jwalk");
+    }
 }
 
 #[test]
 fn crawl_builds_tree_with_exclusions() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    tree(&root);
-    let mut rules = Config::default().rules();
-    rules.exclude_paths.insert(root.join("excluded"));
-    let (ix, rep) = crawl(&root, rules);
+    for (cname, c) in crawlers() {
+        let crawl = |root: &Path, rules| crawl_with(c.as_ref(), root, rules);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        tree(&root);
+        let mut rules = Config::default().rules();
+        rules.exclude_paths.insert(root.join("excluded"));
+        let (ix, rep) = crawl(&root, rules);
 
-    assert!(ix.lookup(&root.join("a/b/c/three.md")).is_some());
-    assert!(
-        ix.lookup(&root.join(".hidden/yes.txt")).is_some(),
-        "hidden files are indexed"
-    );
-    assert!(ix.lookup(&root.join("proj/src/main.rs")).is_some());
-    assert!(ix.lookup(&root.join("proj/.git")).is_none());
-    assert!(ix.lookup(&root.join("proj/node_modules")).is_none());
-    assert!(ix.lookup(&root.join("excluded")).is_none());
+        assert!(ix.lookup(&root.join("a/b/c/three.md")).is_some());
+        assert!(
+            ix.lookup(&root.join(".hidden/yes.txt")).is_some(),
+            "hidden files are indexed"
+        );
+        assert!(ix.lookup(&root.join("proj/src/main.rs")).is_some());
+        assert!(ix.lookup(&root.join("proj/.git")).is_none());
+        assert!(ix.lookup(&root.join("proj/node_modules")).is_none());
+        assert!(ix.lookup(&root.join("excluded")).is_none());
 
-    // Symlinks are recorded but not followed.
-    let l = ix.lookup(&root.join("link-to-a")).unwrap();
-    assert!(ix.entry(l).flags & flag::SYMLINK != 0);
-    assert!(ix.lookup(&root.join("link-to-a/one.txt")).is_none());
+        // Symlinks are recorded but not followed.
+        let l = ix.lookup(&root.join("link-to-a")).unwrap();
+        assert!(ix.entry(l).flags & flag::SYMLINK != 0);
+        assert!(ix.lookup(&root.join("link-to-a/one.txt")).is_none());
 
-    let f = ix.lookup(&root.join("a/one.txt")).unwrap();
-    assert_eq!(ix.entry(f).size, 5);
-    assert!(ix.entry(f).mtime > 1_600_000_000);
-    assert_eq!(ix.full_path(f), root.join("a/one.txt").to_str().unwrap());
-    assert_eq!(rep.entries as usize, ix.counts().live - 1);
-    assert!(rep.skipped.is_empty());
+        let f = ix.lookup(&root.join("a/one.txt")).unwrap();
+        assert_eq!(ix.entry(f).size, 5);
+        assert!(ix.entry(f).mtime > 1_600_000_000);
+        assert_eq!(ix.full_path(f), root.join("a/one.txt").to_str().unwrap());
+        assert_eq!(rep.entries as usize, ix.counts().live - 1, "{cname}");
+        assert!(rep.skipped.is_empty());
+    }
 }
 
 #[test]
 fn unreadable_folder_is_skipped_not_fatal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    tree(&root);
-    let locked = root.join("a/b");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let (ix, rep) = crawl(&root, Rules::default());
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    for (cname, c) in crawlers() {
+        let crawl = |root: &Path, rules| crawl_with(c.as_ref(), root, rules);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        tree(&root);
+        let locked = root.join("a/b");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (ix, rep) = crawl(&root, Rules::default());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert_eq!(rep.skipped, vec![locked.clone()]);
-    assert!(
-        ix.lookup(&locked).is_some(),
-        "the folder itself is still listed"
-    );
-    assert!(ix.lookup(&root.join("a/one.txt")).is_some());
+        assert_eq!(rep.skipped, vec![locked.clone()], "{cname}");
+        assert!(
+            ix.lookup(&locked).is_some(),
+            "the folder itself is still listed"
+        );
+        assert!(
+            ix.entry(ix.lookup(&locked).unwrap()).flags & flag::UNREADABLE != 0,
+            "{cname}"
+        );
+        assert!(ix.lookup(&root.join("a/one.txt")).is_some());
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use seek::config::Config;
-use seek::crawl::{JwalkCrawler, build_index};
+use seek::crawl::{self, build_index};
 use seek::fuzzy::{self, Sort};
 use seek::index::Index;
 use seek::snapshot;
@@ -118,9 +118,11 @@ fn run() -> Result<()> {
 }
 
 fn rebuild_index(config: &Config, snap: &Path) -> Result<Index> {
-    let crawler = JwalkCrawler::new(config.crawl_threads);
-    eprintln!("seek: indexing with {} threads…", crawler.threads);
-    let (index, report) = build_index(config, &crawler, |root| eprintln!("  {}", root.display()));
+    let crawler = crawl::make(config, None);
+    eprintln!("seek: indexing ({} crawler)…", config.crawler);
+    let (index, report) = build_index(config, crawler.as_ref(), |root| {
+        eprintln!("  {}", root.display())
+    });
     let t = Instant::now();
     let bytes = snapshot::save(&index, snap)?;
     eprintln!(

@@ -54,6 +54,16 @@ pub trait Crawler: Send + Sync {
     ) -> CrawlReport;
 }
 
+/// The crawler chosen in the config, with `threads` overriding `crawl_threads`
+/// (1 = serial, for small rescans).
+pub fn make(config: &Config, threads: Option<usize>) -> Box<dyn Crawler> {
+    let threads = threads.unwrap_or(config.crawl_threads);
+    match config.crawler.as_str() {
+        "jwalk" => Box::new(JwalkCrawler::new(threads)),
+        _ => Box::new(crate::bulk::BulkCrawler::new(threads)),
+    }
+}
+
 pub struct JwalkCrawler {
     pub threads: usize,
 }

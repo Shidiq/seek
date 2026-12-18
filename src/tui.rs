@@ -24,7 +24,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::Config;
-use crate::crawl::{JwalkCrawler, build_shared};
+use crate::crawl::{self, build_shared};
 use crate::fuzzy::{self, Results, Searcher, Sort};
 use crate::index::{Index, flag};
 use crate::view;
@@ -705,8 +705,8 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
             std::thread::Builder::new()
                 .name("seek-build".into())
                 .spawn(move || {
-                    let crawler = JwalkCrawler::new(cfg.crawl_threads);
-                    build_shared(&cfg, &crawler, &sh.index, |_| {});
+                    let crawler = crawl::make(&cfg, None);
+                    build_shared(&cfg, crawler.as_ref(), &sh.index, |_| {});
                     let _ = crate::snapshot::save(&sh.index.read().expect("index lock"), &snap);
                     if let Ok(e) = Engine::start_shared(&cfg, sh, opts) {
                         *eng.lock().expect("engine lock") = Some(e);
