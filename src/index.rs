@@ -204,6 +204,12 @@ pub struct Index {
     pub config_hash: u64,
     /// Folders that could not be read (TCC / permissions).
     pub skipped: Vec<String>,
+    /// Entries renamed since load, in order (lets a matcher re-read their names).
+    #[rkyv(with = rkyv::with::Skip)]
+    pub renamed_log: Vec<u32>,
+    /// Entries tombstoned since load.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub removed_count: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +547,9 @@ impl Index {
                 c = self.entries[c as usize].next_sibling;
             }
             let e = &mut self.entries[i as usize];
+            if e.is_live() {
+                self.removed_count += 1;
+            }
             e.flags |= flag::DELETED;
             e.first_child = NONE;
         }
@@ -566,6 +575,9 @@ impl Index {
         }
         self.unlink(idx);
         let name = self.names.intern(new_name);
+        if self.entries[idx as usize].name != name {
+            self.renamed_log.push(idx);
+        }
         self.entries[idx as usize].name = name;
         self.link(new_parent, idx);
     }

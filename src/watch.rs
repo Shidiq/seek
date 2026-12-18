@@ -27,22 +27,35 @@ pub enum Origin {
     Built(String),
 }
 
-/// Load the snapshot, or crawl everything when it is missing, corrupt, built with
-/// another config, or when the volume's FSEvents history was reset.
+/// Load the snapshot if it can be used as is. `Err` says why it cannot: missing,
+/// corrupt, built with another config, or the volume's FSEvents history was reset.
+pub fn load_valid(config: &Config, snap: &Path) -> std::result::Result<Index, String> {
+    let ix = match snapshot::load(snap) {
+        Ok(ix) => ix,
+        Err(_) if !snap.exists() => return Err("no snapshot".into()),
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    if ix.config_hash != config.index_hash() {
+        return Err("config changed".into());
+    }
+    if ix.event_id == 0 {
+        return Err("no event id".into());
+    }
+    if let Some(r) = ix
+        .roots
+        .iter()
+        .find(|r| r.volume_uuid.is_some() && r.volume_uuid != fsevents::volume_uuid(Path::new(&r.path)))
+    {
+        return Err(format!("FSEvents history reset for {}", r.path));
+    }
+    Ok(ix)
+}
+
+/// [`load_valid`], or crawl everything and save a fresh snapshot.
 pub fn load_or_build(config: &Config, snap: &Path, progress: impl FnMut(&Path)) -> Result<(Index, Origin)> {
-    let reason = match snapshot::load(snap) {
-        Ok(ix) if ix.config_hash != config.index_hash() => "config changed".to_string(),
-        Ok(ix) if ix.event_id == 0 => "no event id".to_string(),
-        Ok(ix) => match ix
-            .roots
-            .iter()
-            .find(|r| r.volume_uuid.is_some() && r.volume_uuid != fsevents::volume_uuid(Path::new(&r.path)))
-        {
-            Some(r) => format!("FSEvents history reset for {}", r.path),
-            None => return Ok((ix, Origin::Snapshot)),
-        },
-        Err(e) if snap.exists() => format!("{e:#}"),
-        Err(_) => "no snapshot".to_string(),
+    let reason = match load_valid(config, snap) {
+        Ok(ix) => return Ok((ix, Origin::Snapshot)),
+        Err(why) => why,
     };
     let crawler = JwalkCrawler::new(config.crawl_threads);
     let (index, _) = build_index(config, &crawler, progress);
@@ -55,6 +68,12 @@ pub struct Shared {
     /// Bumped after every batch that changed the index.
     pub generation: AtomicU64,
     pub status: Mutex<Status>,
+}
+
+impl Shared {
+    pub fn new(index: Index) -> Self {
+        Shared { index: RwLock::new(index), generation: AtomicU64::new(0), status: Mutex::new(Status::default()) }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -119,19 +138,23 @@ impl Engine {
     /// Start watching every root of `index`, replaying FSEvents history after
     /// `index.event_id`.
     pub fn start(config: &Config, index: Index, opts: Options) -> Result<Engine> {
+        Self::start_shared(config, Arc::new(Shared::new(index)), opts)
+    }
+
+    /// Like [`Engine::start`], for an index that others already share.
+    pub fn start_shared(config: &Config, shared: Arc<Shared>, opts: Options) -> Result<Engine> {
         let rules = Arc::new(config.rules());
-        let since = (index.event_id > 0).then_some(index.event_id);
-        let roots: Vec<(PathBuf, bool)> = index
-            .roots
-            .iter()
-            .filter(|r| index.entry(r.idx).is_live())
-            .map(|r| (PathBuf::from(&r.path), r.cloud))
-            .collect();
-        let shared = Arc::new(Shared {
-            index: RwLock::new(index),
-            generation: AtomicU64::new(0),
-            status: Mutex::new(Status::default()),
-        });
+        let (since, roots) = {
+            let index = shared.index.read().expect("index lock");
+            let since = (index.event_id > 0).then_some(index.event_id);
+            let roots: Vec<(PathBuf, bool)> = index
+                .roots
+                .iter()
+                .filter(|r| index.entry(r.idx).is_live())
+                .map(|r| (PathBuf::from(&r.path), r.cloud))
+                .collect();
+            (since, roots)
+        };
         let (tx, rx) = mpsc::channel();
         let replay: Replay = Arc::new((Mutex::new(0), Condvar::new()));
 

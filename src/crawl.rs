@@ -6,7 +6,7 @@
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use jwalk::{ClientState, Parallelism, WalkDirGeneric};
@@ -162,32 +162,62 @@ pub struct BuildReport {
 }
 
 /// Build a fresh index of every configured root.
-pub fn build_index(config: &Config, crawler: &dyn Crawler, mut progress: impl FnMut(&Path)) -> (Index, BuildReport) {
+pub fn build_index(config: &Config, crawler: &dyn Crawler, progress: impl FnMut(&Path)) -> (Index, BuildReport) {
+    let lock = RwLock::new(Index::new());
+    let report = build_shared(config, crawler, &lock, progress);
+    (lock.into_inner().expect("index lock"), report)
+}
+
+/// Build into a shared index, taking the write lock per entry so readers (the UI
+/// and its matcher) see results while the crawl is still running.
+pub fn build_shared(
+    config: &Config,
+    crawler: &dyn Crawler,
+    index: &RwLock<Index>,
+    mut progress: impl FnMut(&Path),
+) -> BuildReport {
     let start = Instant::now();
     // Record the event id *before* crawling, so a later FSEvents replay also covers
     // changes that happened during the crawl.
     let event_id = crate::fsevents::current_event_id();
     let rules = Arc::new(config.rules());
-    let mut index = Index::new();
+    *index.write().expect("index lock") = Index::new();
     let mut report = BuildReport { entries: 0, skipped: vec![], errors: 0, elapsed: Duration::ZERO };
     for root in config.resolved_roots() {
         progress(&root.path);
         let Ok(m) = std::fs::symlink_metadata(&root.path) else { continue };
-        let ridx = index.add_root(&root.path, &Meta::from_metadata(&m), root.cloud);
-        if let Some(r) = index.roots.last_mut() {
-            r.volume_uuid = crate::fsevents::volume_uuid(&root.path);
-        }
-        let r = crawler.crawl(&root.path, ridx, &rules, &mut index);
+        let ridx = {
+            let mut ix = index.write().expect("index lock");
+            let ridx = ix.add_root(&root.path, &Meta::from_metadata(&m), root.cloud);
+            if let Some(r) = ix.roots.last_mut() {
+                r.volume_uuid = crate::fsevents::volume_uuid(&root.path);
+            }
+            ridx
+        };
+        let r = crawler.crawl(&root.path, ridx, &rules, &mut LockedSink(index));
         report.entries += r.entries + 1;
         report.errors += r.errors;
         report.skipped.extend(r.skipped);
     }
     report.elapsed = start.elapsed();
-    index.event_id = event_id;
-    index.built_unix = crate::now_unix();
-    index.crawl_ms = report.elapsed.as_millis() as u64;
-    index.config_hash = config.index_hash();
-    index.skipped = report.skipped.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    index.names.drop_table();
-    (index, report)
+    let mut ix = index.write().expect("index lock");
+    ix.event_id = event_id;
+    ix.built_unix = crate::now_unix();
+    ix.crawl_ms = report.elapsed.as_millis() as u64;
+    ix.config_hash = config.index_hash();
+    ix.skipped = report.skipped.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    ix.names.drop_table();
+    report
+}
+
+/// A [`CrawlSink`] writing into a locked, shared index.
+struct LockedSink<'a>(&'a RwLock<Index>);
+
+impl CrawlSink for LockedSink<'_> {
+    fn entry(&mut self, parent: u32, name: &[u8], meta: &Meta) -> u32 {
+        self.0.write().expect("index lock").add_child(parent, name, meta)
+    }
+    fn unreadable(&mut self, idx: Option<u32>, path: &Path) {
+        self.0.write().expect("index lock").unreadable(idx, path);
+    }
 }

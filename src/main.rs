@@ -56,6 +56,16 @@ enum Cmd {
     },
     /// Keep the index live in the foreground and log every change (Ctrl-C saves and exits)
     Watch,
+    /// Measure keystroke-to-render latency headlessly
+    #[command(hide = true)]
+    Bench {
+        #[arg(long, default_value_t = 160)]
+        width: u16,
+        #[arg(long, default_value_t = 50)]
+        height: u16,
+        /// Queries to type, one character at a time
+        queries: Vec<String>,
+    },
 }
 
 fn main() {
@@ -81,10 +91,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Watch) => watch_mode(&config, &snap),
+        Some(Cmd::Bench { width, height, ref queries }) => bench_mode(&config, &snap, queries, width, height),
         None if cli.print => print_mode(&cli, &config, &snap),
-        None => {
-            anyhow::bail!("the interactive UI arrives in phase 3; use `seek --print <query>` for now")
-        }
+        None => ui_mode(&cli, &config, &snap),
     }
 }
 
@@ -191,6 +200,49 @@ fn write_paths(cli: &Cli, index: &Index, hits: &[u32]) -> Result<()> {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+fn ui_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
+    let session = seek::tui::run(config, snap, &cli.query.join(" "))?;
+    let action = seek::tui::perform(&session.exit);
+    // Save what the watcher learned while the UI was open.
+    if let Some(engine) = session.engine.lock().expect("engine lock").take() {
+        engine.shutdown(true)?;
+    }
+    if !session.latencies.is_empty() {
+        if std::env::var("SEEK_TRACE").is_ok_and(|v| v == "v") {
+            let each: Vec<String> = session.latencies.iter().map(|l| format!("{l:.1}")).collect();
+            eprintln!("seek: per keystroke ms: {}", each.join(" "));
+        }
+        let mut v = session.latencies.clone();
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        eprintln!(
+            "seek: {} keystrokes, render latency p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+            v.len(),
+            pct(0.5),
+            pct(0.95),
+            v[v.len() - 1]
+        );
+    }
+    action
+}
+
+fn bench_mode(config: &Config, snap: &Path, queries: &[String], width: u16, height: u16) -> Result<()> {
+    let index = load_or_build(config, snap)?;
+    let shared = Arc::new(seek::watch::Shared::new(index));
+    let mut v = seek::tui::bench(shared, queries, width, height)?;
+    anyhow::ensure!(!v.is_empty(), "no keystrokes");
+    v.sort_by(f64::total_cmp);
+    let pct = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    println!(
+        "{} keystrokes: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+        v.len(),
+        pct(0.5),
+        pct(0.95),
+        v[v.len() - 1]
+    );
+    Ok(())
 }
 
 fn watch_mode(config: &Config, snap: &Path) -> Result<()> {

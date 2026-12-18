@@ -1,0 +1,804 @@
+//! Interactive UI: ratatui on stderr (stdout stays free for `Ctrl-D`), nucleo matching
+//! on worker threads, index and watcher on their own threads. The UI thread only
+//! handles keys, ticks the matcher and renders.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use nucleo::Matcher;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::config::Config;
+use crate::crawl::{JwalkCrawler, build_shared};
+use crate::feed::{self, Feed};
+use crate::index::{Index, flag};
+use crate::view;
+use crate::watch::{self, Engine, Options, Shared};
+
+/// What to do after the UI is torn down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exit {
+    Quit,
+    Open(PathBuf),
+    Reveal(PathBuf),
+    Edit(PathBuf),
+    /// Print this folder on stdout (for `cd`).
+    Cd(PathBuf),
+}
+
+enum Ev {
+    Key(KeyEvent),
+    Redraw,
+    Wake,
+}
+
+pub struct App {
+    shared: Arc<Shared>,
+    pub feed: Feed,
+    matcher: Matcher,
+    query: String,
+    /// Cursor position in chars.
+    cursor: usize,
+    /// Position in the matched list (may point at a stale item; normalized on draw).
+    selected: u32,
+    offset: u32,
+    list_height: u32,
+    message: Option<(String, Instant, bool)>,
+    building: Arc<AtomicBool>,
+    preview: Option<Child>,
+    home: String,
+    now: i64,
+}
+
+impl App {
+    pub fn new(shared: Arc<Shared>, notify: Arc<dyn Fn() + Send + Sync>, building: Arc<AtomicBool>) -> App {
+        let feed = Feed::new(&shared, notify);
+        App {
+            shared,
+            feed,
+            matcher: Matcher::new(feed::matcher_config()),
+            query: String::new(),
+            cursor: 0,
+            selected: 0,
+            offset: 0,
+            list_height: 20,
+            message: None,
+            building,
+            preview: None,
+            home: crate::config::home().to_string_lossy().into_owned(),
+            now: crate::now_unix() as i64,
+        }
+    }
+
+    pub fn set_query(&mut self, q: &str) {
+        self.query = q.to_string();
+        self.cursor = self.query.chars().count();
+        self.query_changed();
+    }
+
+    fn query_changed(&mut self) {
+        self.feed.set_query(&self.query);
+        self.selected = 0;
+        self.offset = 0;
+    }
+
+    fn byte_at(&self, char_pos: usize) -> usize {
+        self.query.char_indices().nth(char_pos).map_or(self.query.len(), |(b, _)| b)
+    }
+
+    pub fn insert(&mut self, c: char) {
+        let b = self.byte_at(self.cursor);
+        self.query.insert(b, c);
+        self.cursor += 1;
+        self.query_changed();
+    }
+
+    fn delete_back(&mut self, words: bool) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.byte_at(self.cursor);
+        let mut start_char = self.cursor - 1;
+        if words {
+            let chars: Vec<char> = self.query.chars().collect();
+            while start_char > 0 && chars[start_char].is_whitespace() {
+                start_char -= 1;
+            }
+            while start_char > 0 && !chars[start_char - 1].is_whitespace() {
+                start_char -= 1;
+            }
+        }
+        let start = self.byte_at(start_char);
+        self.query.replace_range(start..end, "");
+        self.cursor = start_char;
+        self.query_changed();
+    }
+
+    fn flash(&mut self, msg: impl Into<String>, error: bool) {
+        self.message = Some((msg.into(), Instant::now(), error));
+    }
+
+    /// Entry index of the selected row, if it is still valid.
+    fn selected_entry(&self) -> Option<(u32, PathBuf, bool)> {
+        let snap = self.feed.nucleo.snapshot();
+        let ix = self.shared.index.read().expect("index lock");
+        let item = snap.get_matched_item(self.selected)?;
+        let idx = *item.data;
+        if !feed::item_is_current(&ix, idx, &item.matcher_columns[0]) {
+            return None;
+        }
+        Some((idx, PathBuf::from(ix.full_path(idx)), ix.entry(idx).is_dir()))
+    }
+
+    /// Next valid matched position from `from` in direction `dir` (±1), at most `limit` steps.
+    fn valid_pos(&self, ix: &Index, from: i64, dir: i64, limit: u32) -> Option<u32> {
+        let snap = self.feed.nucleo.snapshot();
+        let n = snap.matched_item_count() as i64;
+        let mut p = from;
+        for _ in 0..limit {
+            if p < 0 || p >= n {
+                return None;
+            }
+            let item = snap.get_matched_item(p as u32)?;
+            if feed::item_is_current(ix, *item.data, &item.matcher_columns[0]) {
+                return Some(p as u32);
+            }
+            p += dir;
+        }
+        None
+    }
+
+    fn move_by(&mut self, delta: i64) {
+        let ix = self.shared.index.read().expect("index lock");
+        let dir = delta.signum();
+        let mut pos = self.selected as i64;
+        for _ in 0..delta.unsigned_abs() {
+            match self.valid_pos(&ix, pos + dir, dir, 10_000) {
+                Some(p) => pos = p as i64,
+                None => break,
+            }
+        }
+        self.selected = pos as u32;
+    }
+
+    /// Handle a key. `Some(exit)` ends the UI.
+    pub fn on_key(&mut self, k: KeyEvent) -> Option<Exit> {
+        if k.kind == KeyEventKind::Release {
+            return None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match (k.code, ctrl) {
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => return Some(Exit::Quit),
+            (KeyCode::Enter, _) => return self.selected_entry().map(|(_, p, _)| Exit::Open(p)),
+            (KeyCode::Char('o'), true) => return self.selected_entry().map(|(_, p, _)| Exit::Reveal(p)),
+            (KeyCode::Char('e'), true) => return self.selected_entry().map(|(_, p, _)| Exit::Edit(p)),
+            (KeyCode::Char('d'), true) => {
+                return self.selected_entry().map(|(_, p, is_dir)| {
+                    Exit::Cd(if is_dir { p } else { p.parent().map_or(p.clone(), Path::to_path_buf) })
+                });
+            }
+            (KeyCode::Char('y'), true) => self.copy_selected(),
+            (KeyCode::Char('p'), true) => self.quick_look(),
+            (KeyCode::Char(' '), false) if self.query.is_empty() => self.quick_look(),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), true) | (KeyCode::BackTab, _) => self.move_by(-1),
+            (KeyCode::Down, _) | (KeyCode::Char('j'), true) | (KeyCode::Tab, _) => self.move_by(1),
+            (KeyCode::PageUp, _) => self.move_by(-(self.list_height.max(2) as i64 - 1)),
+            (KeyCode::PageDown, _) => self.move_by(self.list_height.max(2) as i64 - 1),
+            (KeyCode::Left, _) => self.cursor = self.cursor.saturating_sub(1),
+            (KeyCode::Right, _) => self.cursor = (self.cursor + 1).min(self.query.chars().count()),
+            (KeyCode::Home, _) | (KeyCode::Char('a'), true) => self.cursor = 0,
+            (KeyCode::End, _) => self.cursor = self.query.chars().count(),
+            (KeyCode::Backspace, _) if alt => self.delete_back(true),
+            (KeyCode::Char('w'), true) => self.delete_back(true),
+            (KeyCode::Backspace, _) | (KeyCode::Char('h'), true) => self.delete_back(false),
+            (KeyCode::Char('u'), true) => {
+                self.query.clear();
+                self.cursor = 0;
+                self.query_changed();
+            }
+            (KeyCode::Char(c), false) => self.insert(c),
+            _ => {}
+        }
+        None
+    }
+
+    fn copy_selected(&mut self) {
+        let Some((_, path, _)) = self.selected_entry() else { return };
+        let res = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin.take().expect("piped").write_all(path.to_string_lossy().as_bytes())?;
+                c.wait()
+            });
+        match res {
+            Ok(s) if s.success() => self.flash(format!("Copied {}", path.display()), false),
+            Ok(s) => self.flash(format!("pbcopy failed: {s}"), true),
+            Err(e) => self.flash(format!("pbcopy: {e}"), true),
+        }
+    }
+
+    fn quick_look(&mut self) {
+        let Some((idx, path, _)) = self.selected_entry() else { return };
+        if let Some(mut c) = self.preview.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let cloud = self.shared.index.read().expect("index lock").entry(idx).flags & flag::DATALESS != 0;
+        match Command::new("qlmanage")
+            .arg("-p")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => {
+                self.preview = Some(c);
+                if cloud {
+                    self.flash("Quick Look downloads this cloud file", false);
+                }
+            }
+            Err(e) => self.flash(format!("qlmanage: {e}"), true),
+        }
+    }
+
+    pub fn close_preview(&mut self) {
+        if let Some(mut c) = self.preview.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        let [top, list, bottom] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        self.list_height = list.height as u32;
+        self.now = crate::now_unix() as i64;
+
+        let ix = self.shared.index.read().expect("index lock");
+        let snap = self.feed.nucleo.snapshot();
+        let matched = snap.matched_item_count();
+        let total = snap.item_count();
+
+        // Normalize selection onto a valid row, then scroll it into view.
+        if let Some(p) = self
+            .valid_pos(&ix, self.selected as i64, 1, 10_000)
+            .or_else(|| self.valid_pos(&ix, self.selected as i64, -1, 10_000))
+        {
+            self.selected = p;
+        } else {
+            self.selected = 0;
+        }
+        if self.selected < self.offset {
+            self.offset = self.selected;
+        }
+        let height = list.height as usize;
+        let mut rows: Vec<(u32, u32)> = Vec::with_capacity(height); // (pos, entry)
+        loop {
+            rows.clear();
+            let mut p = self.offset;
+            while rows.len() < height && p < matched {
+                if let Some(item) = snap.get_matched_item(p)
+                    && feed::item_is_current(&ix, *item.data, &item.matcher_columns[0])
+                {
+                    rows.push((p, *item.data));
+                }
+                p += 1;
+            }
+            let visible = rows.iter().any(|&(p, _)| p == self.selected);
+            if visible || rows.is_empty() || self.selected < self.offset || height == 0 {
+                break;
+            }
+            self.offset = rows.get(1).map_or(self.offset + 1, |&(p, _)| p);
+        }
+
+        // Prompt and counter.
+        let counter = format!(" {}/{} ", group(matched as u64), group(total as u64));
+        let prompt = Line::from(vec![
+            Span::styled("❯ ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::raw(self.query.clone()),
+        ]);
+        f.render_widget(Paragraph::new(prompt), top);
+        let cw = counter.width() as u16;
+        if top.width > cw + 10 {
+            let r = Rect { x: top.x + top.width - cw, width: cw, ..top };
+            f.render_widget(Paragraph::new(Span::styled(counter, Style::new().fg(Color::DarkGray))), r);
+        }
+        let before: String = self.query.chars().take(self.cursor).collect();
+        f.set_cursor_position(Position { x: top.x + 2 + before.width() as u16, y: top.y });
+
+        // Rows.
+        let pattern = self.feed.nucleo.pattern.column_pattern(0);
+        let mut indices = Vec::new();
+        let mut path_buf = Vec::with_capacity(256);
+        for (i, &(pos, idx)) in rows.iter().enumerate() {
+            let e = *ix.entry(idx);
+            let name = String::from_utf8_lossy(ix.name(idx)).into_owned();
+            indices.clear();
+            if let Some(item) = snap.get_matched_item(pos) {
+                pattern.indices(item.matcher_columns[0].slice(..), &mut self.matcher, &mut indices);
+                indices.sort_unstable();
+                indices.dedup();
+            }
+            let parent_path = if e.parent == crate::index::NONE {
+                // A root: show the folder that contains it.
+                let full = ix.full_path(idx);
+                Path::new(&full).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+            } else {
+                ix.full_path_into(e.parent, &mut path_buf);
+                String::from_utf8_lossy(&path_buf).into_owned()
+            };
+            let parent = view::folder(&parent_path, &self.home);
+            let selected = pos == self.selected;
+            let line = row_line(&RowSpec {
+                width: list.width as usize,
+                name: &name,
+                highlights: &indices,
+                parent: &parent,
+                is_dir: e.is_dir(),
+                dataless: e.is_dataless(),
+                symlink: e.flags & flag::SYMLINK != 0,
+                size: view::size(e.size, e.is_dir()),
+                date: view::date(e.mtime, self.now),
+                selected,
+            });
+            let r = Rect { y: list.y + i as u16, height: 1, ..list };
+            f.render_widget(Paragraph::new(line), r);
+        }
+
+        // Status bar.
+        let skipped = ix.skipped.len();
+        drop(ix);
+        let mut left: Vec<Span> = Vec::new();
+        if let Some((m, at, err)) = &self.message
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            left.push(Span::styled(m.clone(), Style::new().fg(if *err { Color::Red } else { Color::Green })));
+        }
+        if left.is_empty() {
+            if self.building.load(Ordering::Relaxed) {
+                left.push(Span::styled(
+                    format!("indexing… {} entries", group(total as u64)),
+                    Style::new().fg(Color::Yellow),
+                ));
+            } else if skipped > 0 {
+                left.push(Span::styled(
+                    format!("{skipped} folders skipped — grant Full Disk Access to Ghostty"),
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(left)), bottom);
+        let hints = " ⏎ open  ^O reveal  ^Y copy  ^E edit  ^P look  ^D cd  esc ";
+        let hw = hints.width() as u16;
+        if bottom.width > hw + 50 {
+            let r = Rect { x: bottom.x + bottom.width - hw, width: hw, ..bottom };
+            f.render_widget(Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))), r);
+        }
+    }
+}
+
+struct RowSpec<'a> {
+    width: usize,
+    name: &'a str,
+    highlights: &'a [u32],
+    parent: &'a str,
+    is_dir: bool,
+    dataless: bool,
+    symlink: bool,
+    size: String,
+    date: String,
+    selected: bool,
+}
+
+fn row_line(r: &RowSpec) -> Line<'static> {
+    let base = if r.selected { Style::new().bg(Color::Rgb(45, 50, 62)) } else { Style::new() };
+    let marker = if r.dataless {
+        "☁ "
+    } else if r.symlink {
+        "↪ "
+    } else if r.is_dir {
+        "▸ "
+    } else {
+        "  "
+    };
+    let right = if r.width >= 70 { format!(" {:>7}  {:>10}", r.size, r.date) } else { String::new() };
+    let left_w = r.width.saturating_sub(right.width() + 2);
+
+    let mut spans = vec![Span::styled(
+        marker,
+        base.fg(if r.dataless { Color::LightBlue } else { Color::DarkGray }),
+    )];
+    let name_style = if r.is_dir { base.fg(Color::Blue).add_modifier(Modifier::BOLD) } else { base };
+    let hl = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let mut used = 0;
+    let mut chunk = String::new();
+    let mut chunk_hl = false;
+    for (ci, c) in r.name.chars().enumerate() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > left_w.saturating_sub(1) && used + cw > left_w {
+            break;
+        }
+        let is_hl = r.highlights.binary_search(&(ci as u32)).is_ok();
+        if is_hl != chunk_hl && !chunk.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut chunk), if chunk_hl { hl } else { name_style }));
+        }
+        chunk_hl = is_hl;
+        chunk.push(c);
+        used += cw;
+    }
+    if !chunk.is_empty() {
+        spans.push(Span::styled(chunk, if chunk_hl { hl } else { name_style }));
+    }
+    let room = left_w.saturating_sub(used + 2);
+    if room >= 4 && !r.parent.is_empty() {
+        let p = view::truncate_left(r.parent, room);
+        used += 2 + p.width();
+        spans.push(Span::styled(format!("  {p}"), base.fg(Color::DarkGray)));
+    }
+    let pad = left_w.saturating_sub(used);
+    spans.push(Span::styled(" ".repeat(pad), base));
+    spans.push(Span::styled(right, base.fg(Color::DarkGray)));
+    Line::from(spans)
+}
+
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Restores the terminal even when the UI panics or returns early.
+struct TermGuard;
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let _ = crossterm::execute!(io::stderr(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
+pub struct Session {
+    pub exit: Exit,
+    pub engine: Arc<Mutex<Option<Engine>>>,
+    /// Keystroke-to-render latencies (ms) when tracing.
+    pub latencies: Vec<f64>,
+}
+
+/// Run the interactive UI until the user picks an action or quits.
+pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session> {
+    let building = Arc::new(AtomicBool::new(false));
+    let engine: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
+    let opts = Options::from_config(config, Some(snap.to_path_buf()));
+
+    let shared = match watch::load_valid(config, snap) {
+        Ok(index) => {
+            let shared = Arc::new(Shared::new(index));
+            *engine.lock().expect("engine lock") = Some(Engine::start_shared(config, Arc::clone(&shared), opts)?);
+            shared
+        }
+        Err(_) => {
+            // First run (or unusable snapshot): crawl in the background and stream
+            // results into the UI as they are found.
+            let shared = Arc::new(Shared::new(Index::new()));
+            building.store(true, Ordering::Relaxed);
+            let (cfg, sh, eng, b, snap) =
+                (config.clone(), Arc::clone(&shared), Arc::clone(&engine), Arc::clone(&building), snap.to_path_buf());
+            std::thread::Builder::new().name("seek-build".into()).spawn(move || {
+                let crawler = JwalkCrawler::new(cfg.crawl_threads);
+                build_shared(&cfg, &crawler, &sh.index, |_| {});
+                let _ = crate::snapshot::save(&sh.index.read().expect("index lock"), &snap);
+                if let Ok(e) = Engine::start_shared(&cfg, sh, opts) {
+                    *eng.lock().expect("engine lock") = Some(e);
+                }
+                b.store(false, Ordering::Relaxed);
+            })?;
+            shared
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Ev>();
+    let pending = Arc::new(AtomicBool::new(false));
+    let notify: Arc<dyn Fn() + Send + Sync> = {
+        let (tx, pending) = (tx.clone(), Arc::clone(&pending));
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let _ = tx.send(Ev::Wake);
+            }
+        })
+    };
+    let mut app = App::new(Arc::clone(&shared), notify, Arc::clone(&building));
+    app.set_query(initial_query);
+
+    terminal::enable_raw_mode().context("raw mode")?;
+    let _guard = TermGuard;
+    crossterm::execute!(io::stderr(), EnterAlternateScreen)?;
+    let mut term = Terminal::new(CrosstermBackend::new(io::stderr()))?;
+
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let input = {
+        let (tx, stop) = (tx.clone(), Arc::clone(&stop_input));
+        std::thread::Builder::new().name("seek-input".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(true) = event::poll(Duration::from_millis(50)) {
+                    match event::read() {
+                        Ok(CEvent::Key(k)) => {
+                            let _ = tx.send(Ev::Key(k));
+                        }
+                        Ok(CEvent::Resize(..)) => {
+                            let _ = tx.send(Ev::Redraw);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })?
+    };
+
+    let trace = std::env::var_os("SEEK_TRACE").is_some();
+    let mut latencies = Vec::new();
+    let mut key_at: Option<Instant> = None;
+    // (matcher ms, draw ms) spent on the pending keystroke.
+    let mut spent = (0.0f64, 0.0f64);
+    let mut breakdown = Vec::new();
+    let mut busy = true;
+    let mut matching = false;
+    let mut dirty = true;
+    let exit = 'ui: loop {
+        // While the matcher runs, go straight back to `tick`, which itself blocks until
+        // the worker finishes (nucleo does not notify on completion of a timed-out tick).
+        let wait = if matching {
+            Duration::ZERO
+        } else if busy {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(500)
+        };
+        let first = match rx.recv_timeout(wait) {
+            Ok(ev) => Some(ev),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break Exit::Quit,
+        };
+        // Apply every queued event before rendering, so fast typing renders once.
+        for ev in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            dirty = true;
+            match ev {
+                Ev::Key(k) => {
+                    key_at.get_or_insert_with(Instant::now);
+                    if let Some(exit) = app.on_key(k) {
+                        break 'ui exit;
+                    }
+                }
+                Ev::Wake => pending.store(false, Ordering::Release),
+                Ev::Redraw => {}
+            }
+        }
+        app.feed.maintain();
+        let t_tick = Instant::now();
+        let status = app.feed.nucleo.tick(10);
+        let t_draw = Instant::now();
+        matching = status.running;
+        if dirty || status.changed || busy {
+            draw(&mut term, &mut app)?;
+            dirty = false;
+        }
+        if key_at.is_some() {
+            spent.0 += (t_draw - t_tick).as_secs_f64() * 1e3;
+            spent.1 += t_draw.elapsed().as_secs_f64() * 1e3;
+        }
+        if let Some(t) = key_at
+            && !status.running
+        {
+            if trace {
+                latencies.push(t.elapsed().as_secs_f64() * 1e3);
+                breakdown.push(spent);
+            }
+            spent = (0.0, 0.0);
+            key_at = None;
+        }
+        busy = status.running || key_at.is_some() || building.load(Ordering::Relaxed) || app.message.is_some();
+        if app.message.as_ref().is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(5)) {
+            app.message = None;
+        }
+    };
+
+    stop_input.store(true, Ordering::Relaxed);
+    let _ = input.join();
+    app.close_preview();
+    drop(term);
+    drop(_guard);
+    if std::env::var("SEEK_TRACE").is_ok_and(|v| v == "v") {
+        let b: Vec<String> = breakdown.iter().map(|(m, d)| format!("{m:.0}+{d:.0}")).collect();
+        eprintln!("seek: matcher+draw ms: {}", b.join(" "));
+    }
+    Ok(Session { exit, engine, latencies })
+}
+
+fn draw<B: Backend>(term: &mut Terminal<B>, app: &mut App) -> Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    term.draw(|f| app.draw(f))?;
+    Ok(())
+}
+
+/// Carry out the action chosen in the UI (terminal already restored).
+pub fn perform(exit: &Exit) -> Result<()> {
+    match exit {
+        Exit::Quit => Ok(()),
+        Exit::Open(p) => run_quiet(Command::new("open").arg(p)),
+        Exit::Reveal(p) => run_quiet(Command::new("open").arg("-R").arg(p)),
+        Exit::Cd(p) => {
+            let mut out = io::stdout().lock();
+            out.write_all(p.as_os_str().as_encoded_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            Ok(())
+        }
+        Exit::Edit(p) => {
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .unwrap_or_else(|_| "hx".into());
+            let mut parts = editor.split_whitespace();
+            let prog = parts.next().unwrap_or("hx");
+            // stdout may be captured (e.g. `cd (seek)`): give the editor the terminal.
+            let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+            let status = Command::new(prog)
+                .args(parts)
+                .arg(p)
+                .stdin(tty.try_clone()?)
+                .stdout(tty.try_clone()?)
+                .stderr(tty)
+                .status()
+                .with_context(|| format!("running {editor}"))?;
+            anyhow::ensure!(status.success(), "{editor} exited with {status}");
+            Ok(())
+        }
+    }
+}
+
+fn run_quiet(cmd: &mut Command) -> Result<()> {
+    let out = cmd.stdin(Stdio::null()).output()?;
+    anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+/// Headless keystroke benchmark: type each query one character at a time, wait for
+/// the matcher, render into an off-screen buffer. Returns per-keystroke ms.
+pub fn bench(shared: Arc<Shared>, queries: &[String], width: u16, height: u16) -> Result<Vec<f64>> {
+    let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
+    let live = shared.index.read().expect("index lock").counts().live as u32;
+    let t = Instant::now();
+    while app.feed.nucleo.snapshot().item_count() < live {
+        app.feed.nucleo.tick(10);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!("bench: {live} items injected in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
+    let mut out = Vec::new();
+    for q in queries {
+        app.set_query("");
+        while app.feed.nucleo.tick(10).running {}
+        for c in q.chars() {
+            let t0 = Instant::now();
+            app.insert(c);
+            while app.feed.nucleo.tick(10).running {}
+            term.draw(|f| app.draw(f))?;
+            out.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let shown = app.feed.nucleo.snapshot().matched_item_count();
+        eprintln!("bench: {q:?} → {shown} matches");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Meta;
+    use ratatui::backend::TestBackend;
+
+    fn key(c: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(c, m)
+    }
+
+    fn app_with(paths: &[&str]) -> (App, Arc<Shared>) {
+        let mut ix = Index::new();
+        let dir = Meta { is_dir: true, ..Default::default() };
+        ix.add_root(Path::new("/r"), &dir, false);
+        for p in paths {
+            let m = if p.ends_with('/') { dir } else { Meta { size: 10, mtime: 1_700_000_000, ..Default::default() } };
+            ix.upsert_path(&Path::new("/r").join(p.trim_end_matches('/')), &m).unwrap();
+        }
+        let n = ix.counts().live as u32;
+        let shared = Arc::new(Shared::new(ix));
+        let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
+        let t = Instant::now();
+        while app.feed.nucleo.snapshot().item_count() < n && t.elapsed() < Duration::from_secs(5) {
+            app.feed.nucleo.tick(10);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (app, shared)
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            assert!(app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE)).is_none());
+        }
+        while app.feed.nucleo.tick(10).running {}
+    }
+
+    fn screen(app: &mut App) -> String {
+        let mut term = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn typing_filters_and_actions_target_selection() {
+        let (mut app, _sh) = app_with(&["docs/", "docs/report.pdf", "code/", "code/main.rs", "code/notes.md"]);
+        type_str(&mut app, "report");
+        let s = screen(&mut app);
+        assert!(s.contains("❯ report"), "{s}");
+        assert!(s.contains("report.pdf") && s.contains("/r/docs"), "{s}");
+        assert!(!s.contains("main.rs"), "{s}");
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Some(Exit::Cd(PathBuf::from("/r/docs")))
+        );
+        assert_eq!(app.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), Some(Exit::Open(PathBuf::from("/r/docs/report.pdf"))));
+
+        // Ctrl-U clears, Ctrl-W deletes a word, Esc quits.
+        app.on_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_str(&mut app, "code main");
+        app.on_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.query, "code ");
+        assert_eq!(app.on_key(key(KeyCode::Esc, KeyModifiers::NONE)), Some(Exit::Quit));
+    }
+
+    #[test]
+    fn deleted_entries_disappear_from_results() {
+        let (mut app, sh) = app_with(&["a/", "a/keep.txt", "a/drop.txt"]);
+        type_str(&mut app, "txt");
+        assert!(screen(&mut app).contains("drop.txt"));
+        sh.index.write().unwrap().remove_path(Path::new("/r/a/drop.txt"));
+        let s = screen(&mut app);
+        assert!(!s.contains("drop.txt") && s.contains("keep.txt"), "{s}");
+        // Ctrl-D on a folder gives the folder itself.
+        app.on_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_str(&mut app, "a");
+        while app.feed.nucleo.tick(10).running {}
+        let _ = screen(&mut app);
+        let first = app.selected_entry().unwrap();
+        let want = if first.2 { first.1.clone() } else { first.1.parent().unwrap().to_path_buf() };
+        assert_eq!(app.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)), Some(Exit::Cd(want)));
+    }
+}
