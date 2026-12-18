@@ -1,58 +1,214 @@
 # seek
 
-Instant file-name search for macOS, inspired by voidtools Everything. Rust, terminal UI.
+Instant file-name search for macOS, in the terminal. Inspired by voidtools Everything,
+with an fzf-like UI: type a few letters, see matches from your whole home folder
+(cloud folders included) as you type, open or reveal the one you want.
 
-**Status: phase 3** — fuzzy-search TUI (ratatui + nucleo-matcher), live index (FSEvents with
-event-id resume), periodic cloud rescans, `--print` mode.
-The query language, sorting and shell integration follow in phase 4.
+- Keeps a compact index of every file name (about 36 bytes per entry) and stays current
+  through FSEvents, so it never rescans on startup.
+- Fuzzy matching on file names, plus Everything-style filters: `ext:`, `path:`, `dm:`,
+  `size:`, `folder:`, `file:`, `cloud:`.
+- Cloud-synced folders (iCloud Drive, Google Drive, Dropbox, OneDrive under
+  `~/Library/CloudStorage`) are indexed without downloading anything; files that are
+  only in the cloud show a ☁.
 
-How it stays current: the snapshot stores the FSEvents event id it covers. On start,
-seek loads the snapshot and asks FSEvents to replay everything after that id, so nothing
-is rescanned. A subtree is rescanned only when FSEvents says it must (`MustScanSubDirs`,
-dropped events, wrapped ids); everything is rebuilt when the snapshot is missing or
-corrupt, the config changed, or the volume's FSEvents history was reset. Cloud roots are
-also rescanned every `cloud_rescan_minutes`, because FSEvents misses remote-side changes.
+## Install
 
 ```sh
 cargo install --path .
-seek                        # interactive search (fuzzy on file names)
-seek spert                  # start with a query
-seek index --rebuild        # crawl all roots, write ~/Library/Caches/seek/index.rkyv
-seek index --stats          # entry count, RAM, snapshot size, skipped folders, last event ID
-seek --print spert pdf      # every term must appear in the file name (smart case)
-seek --print -0 report | xargs -0 ls -l
-seek --print --no-update spert   # search the snapshot as saved, skip the FSEvents replay
-seek watch                  # keep the index live in the foreground, log changes; Ctrl-C saves
+seek index --rebuild     # first full index (a few seconds); later starts load the snapshot
+seek                     # search
 ```
 
-Keys in the UI:
+Then add the `s` shell function (below) and, optionally, a Ghostty hotkey.
+
+### Full Disk Access
+
+macOS hides some folders from terminal apps (Photos library, Mail, Safari data,
+other apps' containers). seek skips them, counts them and says so in the status bar:
+`N folders skipped — grant Full Disk Access to Ghostty`. `seek index --stats` lists them.
+
+To include them: **System Settings → Privacy & Security → Full Disk Access → +**, add
+Ghostty (or your terminal), quit and reopen it, then run `seek index --rebuild`.
+
+Full Disk Access applies to every program you run in that terminal, not only seek.
+Without it, macOS may still ask once per protected folder (Desktop, Documents,
+Downloads) the first time seek reads it.
+
+## Using it
+
+```sh
+seek                       # interactive
+seek spert                 # start with a query
+s                          # same, via the shell function: Ctrl-D cds into the folder
+seek --print ext:pdf spert # print matches (best first) for scripts and pipes
+seek --print -0 dm:today | xargs -0 ls -l
+seek --print --sort size -n 10 'size:>1gb'
+```
+
+On the command line, quote queries that contain `>`, `<`, `$`, `!` or `*`: fish and zsh
+read `size:>1gb` as a redirection to a file named `1gb`, and `.tex$` as a variable.
+Inside the UI, type them as they are.
+
+### Keys
 
 | Key | Action |
 |---|---|
 | `Enter` | open with the default app (`open`) and exit |
 | `Ctrl-O` | reveal in Finder (`open -R`) and exit |
 | `Ctrl-Y` | copy the full path (`pbcopy`) |
-| `Ctrl-E` | open in `$VISUAL` / `$EDITOR` (default `hx`) |
-| `Ctrl-P`, or `Space` with an empty query | Quick Look (`qlmanage -p`) |
+| `Ctrl-E` | open in `$VISUAL` / `$EDITOR` (default `hx`) and exit |
+| `Ctrl-P`, or `Space` while the query is empty | Quick Look (`qlmanage -p`) |
 | `Ctrl-D` | print the folder on stdout and exit (for `cd`) |
-| `↑` `↓` / `Ctrl-K` `Ctrl-J` / `Tab`, `PgUp` `PgDn` | move |
-| `Ctrl-U`, `Ctrl-W`, `Alt-Backspace` | clear query, delete word |
+| `Ctrl-S` | sort: best match → newest → largest → name |
+| `↑` `↓`, `Ctrl-K` `Ctrl-J`, `Tab`, `PgUp` `PgDn` | move |
+| `Ctrl-U` clear · `Ctrl-W` / `Alt-Backspace` delete word · `Ctrl-A` / `End` | edit |
 | `Esc` / `Ctrl-C` | quit |
 
-Rows show ▸ folder, ☁ cloud placeholder (not downloaded), ↪ symlink. The UI draws on
-stderr, so stdout carries only the `Ctrl-D` folder. Opening or previewing a ☁ file makes
+Rows show `▸` folder, `☁` cloud placeholder, `↪` symlink, then the name with matched
+letters highlighted, its folder (dimmed, `~` for home, `iCloud:` and `GoogleDrive:`
+for cloud roots), size and modification date. Opening or previewing a ☁ file makes
 the cloud provider download it.
 
-Config: `~/.config/seek/config.toml` (all keys optional):
+### Query syntax
 
-```toml
-roots = ["~"]                       # add "/Applications", "/Volumes/External", …
-cloud_roots = ["~/Library/CloudStorage", "~/Library/Mobile Documents/com~apple~CloudDocs"]
-exclude_names = [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash", ".Encrypted", ".tmp"]
-exclude_paths = ["~/Library", "/System"]
-cloud_rescan_minutes = 10
-crawl_threads = 0                   # 0 = 2 × cores
+Words are matched fuzzily against file names (`spt` finds `spert.pdf`), all of them
+must match, and lowercase ignores case. Filters can be mixed in anywhere:
+
+| Query | Meaning |
+|---|---|
+| `spert report` | name matches both, fuzzily |
+| `'spert` | exact substring |
+| `^draft` / `.tex$` | name starts / ends with |
+| `!backup` | name does not match |
+| `ext:pdf` · `ext:py;ipynb` | extension (files) |
+| `path:spert` · `path:review/fig` | full path contains (uppercase = case-sensitive) |
+| `folder:` · `file:` | only folders / only files (`folder:spert` = `folder: spert`) |
+| `dm:today` · `dm:yesterday` | modified today / yesterday |
+| `dm:30min` · `dm:12h` · `dm:7d` · `dm:2w` · `dm:3m` · `dm:1y` | modified within (m = months) |
+| `dm:2024` · `dm:2024-05` · `dm:2024-05-13` | modified in that year / month / day |
+| `size:>100mb` · `size:<=2k` · `size:1mb..1gb` · `size:10mb` | size (bare value = at least) |
+| `cloud:` | only cloud placeholders (not downloaded) |
+| `!ext:png` · `!path:archive` | any filter can be negated |
+
+Units: `b`, `kb`/`k`, `mb`/`m`, `gb`/`g`, `tb` (powers of 1024). A filter that can't be
+parsed is shown in red in the status bar and ignored.
+
+## Shell integration (fish)
+
+```sh
+seek shell fish > ~/.config/fish/functions/s.fish
 ```
 
-Folders macOS refuses to list (EPERM) are skipped and counted; grant Full Disk Access to
-your terminal (System Settings → Privacy & Security → Full Disk Access) to include them.
+`s [query]` opens seek; `Ctrl-D` puts you in the selected file's folder (or the selected
+folder). `Enter`, `Ctrl-O` and `Ctrl-E` work as in plain `seek`. The function is in
+[shell/s.fish](shell/s.fish).
+
+To open it with a key as well, add to `~/.config/fish/config.fish`:
+
+```fish
+bind \cf 's; commandline -f repaint'
+```
+
+## Ghostty quick terminal
+
+Ghostty's quick terminal drops down from the top of the screen on a global hotkey, which
+makes seek feel like Spotlight. In `~/.config/ghostty/config`:
+
+```
+keybind = global:cmd+shift+space=toggle_quick_terminal
+quick-terminal-position = top
+quick-terminal-autohide = true
+```
+
+Global hotkeys need Accessibility permission for Ghostty: if `⌘⇧Space` does nothing,
+enable Ghostty in System Settings → Privacy & Security → Accessibility. Reload the
+config, press `⌘⇧Space`, type `s` (or press `Ctrl-F` with the binding above).
+
+## Configuration
+
+`~/.config/seek/config.toml`; every key is optional:
+
+```toml
+# Folders to index. "~" is your home folder. Add "/Applications" or "/Volumes/External".
+roots = ["~"]
+
+# Cloud-synced folders: indexed like roots, but also rescanned every
+# cloud_rescan_minutes, because FSEvents does not see changes made on the server side.
+cloud_roots = ["~/Library/CloudStorage", "~/Library/Mobile Documents/com~apple~CloudDocs"]
+cloud_rescan_minutes = 10     # 0 turns rescans off
+
+# Names skipped wherever they appear (files or folders). .Encrypted and .tmp are
+# Google Drive for desktop internals (staging files, duplicates of My Drive).
+exclude_names = [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash", ".Encrypted", ".tmp"]
+
+# Paths skipped with everything below them. ~/Library is skipped, but the cloud roots
+# inside it are indexed because they are listed above.
+exclude_paths = ["~/Library", "/System"]
+
+crawl_threads = 0             # 0 = 2 × cores
+```
+
+Changing `roots`, `cloud_roots` or the exclusions rebuilds the index on the next start.
+iCloud app folders next to `com~apple~CloudDocs` (e.g. `iCloud~md~obsidian`) are not
+indexed unless you add `"~/Library/Mobile Documents"` to `cloud_roots`.
+
+## Commands
+
+```sh
+seek index --rebuild   # crawl everything again and save a new snapshot
+seek index --stats     # entries, RAM, snapshot size, skipped folders, last FSEvents id
+seek watch             # keep the index live in the foreground and log changes (Ctrl-C saves)
+seek --print --no-update QUERY   # search the snapshot as saved, without replaying changes
+```
+
+The snapshot lives in `~/Library/Caches/seek/index.rkyv`. Deleting it forces a rebuild.
+
+## How it works
+
+- **Index.** One 32-byte record per file or folder (parent, first child, next sibling,
+  name id, size, mtime, flags) and one de-duplicated buffer of names. Full paths are
+  rebuilt on demand.
+- **Crawl.** Parallel directory walk with `lstat` per entry, never reading file
+  contents. Placeholders are recognised by the `SF_DATALESS` flag. Folders that return
+  `EPERM` are skipped and counted.
+- **Snapshot.** The index is saved with rkyv and loaded through mmap, together with the
+  FSEvents event id it covers.
+- **Live updates.** On start, FSEvents replays every change after the saved event id
+  (`sinceWhen`), so nothing is rescanned. Each changed path is re-checked with `lstat`.
+  New or moved folders are crawled. A subtree is rescanned only when FSEvents reports
+  dropped events (`MustScanSubDirs`, `UserDropped`, `KernelDropped`) or wrapped ids.
+  Everything is rebuilt when the snapshot is missing or corrupt, the config changed, or
+  the volume's FSEvents history was reset.
+- **Search.** Scoring is nucleo-matcher's (the matcher Helix uses), run in parallel
+  straight over the name buffer. Only the rows on screen are sorted. Typing more
+  letters re-checks only the previous matches. Filters run before scoring.
+- The UI draws on stderr, so stdout carries only the `Ctrl-D` folder.
+
+## Performance
+
+MacBook Pro M5 (10 cores), APFS, measured with the release build.
+
+| | Result |
+|---|---|
+| First index of `$HOME` (590k entries) | 1.8–2.1 s (`fd -HI` over the same folders: 0.9 s; see below) |
+| Start to first result (load snapshot, replay FSEvents, search) | ~16 ms |
+| Keystroke to rendered results, real terminal, p95 | 14 ms at 590k entries · 24 ms at 1.69M |
+| New file visible in the index | ~100 ms after it is written |
+| Idle CPU (UI open or `seek watch`) | 0% |
+| Memory with the UI open | 45–66 MB at 590k entries · ~165 MB at 1.69M |
+| Snapshot size | ~40 bytes per entry (23 MB for 590k) |
+
+The crawl `lstat`s every entry (for size, date and the cloud flag); `fd` only reads
+directory listings. Without `lstat` the crawl takes 1.0 s. A `getattrlistbulk(2)`
+crawler would get the same attributes in bulk; the `Crawler` trait is the seam for it.
+
+`seek bench QUERY…` (hidden) replays typing headlessly and prints latency percentiles;
+`SEEK_TRACE=1 seek` prints the real keystroke-to-render latencies on exit.
+
+## Development
+
+```sh
+cargo test                    # unit + integration tests (includes live FSEvents tests)
+cargo clippy --all-targets -- -D warnings
+```

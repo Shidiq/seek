@@ -25,7 +25,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::Config;
 use crate::crawl::{JwalkCrawler, build_shared};
-use crate::fuzzy::{self, Results, Searcher};
+use crate::fuzzy::{self, Results, Searcher, Sort};
 use crate::index::{Index, flag};
 use crate::view;
 use crate::watch::{self, Engine, Options, Shared};
@@ -54,6 +54,7 @@ pub struct App {
     pub results: Results,
     /// Sequence number of the newest search submitted.
     wanted: u64,
+    sort: Sort,
     refreshed_at: Instant,
     /// For highlighting matched characters of visible rows.
     matcher: Matcher,
@@ -80,6 +81,7 @@ impl App {
             searcher,
             results: Results::empty(),
             wanted: 0,
+            sort: Sort::Score,
             refreshed_at: Instant::now(),
             matcher: Matcher::new(fuzzy::matcher_config()),
             char_buf: Vec::new(),
@@ -103,7 +105,7 @@ impl App {
     }
 
     fn query_changed(&mut self) {
-        self.wanted = self.searcher.submit(&self.query);
+        self.wanted = self.searcher.submit(&self.query, self.sort);
         self.refreshed_at = Instant::now();
     }
 
@@ -119,6 +121,7 @@ impl App {
         }
         let old = std::mem::replace(&mut self.results, r);
         self.searcher.recycle(old);
+        self.results.set_sort(self.sort);
         true
     }
 
@@ -154,6 +157,7 @@ impl App {
                 }
                 let old = std::mem::replace(&mut self.results, r);
                 self.searcher.recycle(old);
+                self.results.set_sort(self.sort);
             }
         }
         true
@@ -197,8 +201,9 @@ impl App {
 
     /// Entry index of the selected row, if it is still valid.
     fn selected_entry(&mut self) -> Option<(u32, PathBuf, bool)> {
-        let idx = self.results.get(self.selected as usize)?.idx;
-        let ix = self.shared.index.read().expect("index lock");
+        let shared = Arc::clone(&self.shared);
+        let ix = shared.index.read().expect("index lock");
+        let idx = self.results.get(self.selected as usize, &ix)?.idx;
         if (idx as usize) >= ix.len() || !ix.entry(idx).is_live() {
             return None;
         }
@@ -213,7 +218,7 @@ impl App {
             if p < 0 || p >= n {
                 return None;
             }
-            let m = results.get(p as usize)?;
+            let m = results.get(p as usize, ix)?;
             if (m.idx as usize) < ix.len() && ix.entry(m.idx).is_live() {
                 return Some(p as u32);
             }
@@ -254,6 +259,12 @@ impl App {
                 });
             }
             (KeyCode::Char('y'), true) => self.copy_selected(),
+            (KeyCode::Char('s'), true) => {
+                self.sort = self.sort.next();
+                self.results.set_sort(self.sort);
+                self.selected = 0;
+                self.offset = 0;
+            }
             (KeyCode::Char('p'), true) => self.quick_look(),
             (KeyCode::Char(' '), false) if self.query.is_empty() => self.quick_look(),
             (KeyCode::Up, _) | (KeyCode::Char('k'), true) | (KeyCode::BackTab, _) => self.move_by(-1),
@@ -355,7 +366,7 @@ impl App {
             rows.clear();
             let mut p = self.offset;
             while rows.len() < height && p < matched {
-                if let Some(m) = self.results.get(p as usize)
+                if let Some(m) = self.results.get(p as usize, &ix)
                     && (m.idx as usize) < ix.len()
                     && ix.entry(m.idx).is_live()
                 {
@@ -371,7 +382,11 @@ impl App {
         }
 
         // Prompt and counter.
-        let counter = format!(" {}/{} ", group(matched as u64), group(total as u64));
+        let counter = if self.sort == Sort::Score {
+            format!(" {}/{} ", group(matched as u64), group(total as u64))
+        } else {
+            format!(" {}/{} · {} ", group(matched as u64), group(total as u64), self.sort.label())
+        };
         let prompt = Line::from(vec![
             Span::styled("❯ ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::raw(self.query.clone()),
@@ -430,6 +445,9 @@ impl App {
         {
             left.push(Span::styled(m.clone(), Style::new().fg(if *err { Color::Red } else { Color::Green })));
         }
+        if left.is_empty() && !self.results.errors.is_empty() {
+            left.push(Span::styled(self.results.errors.join("; "), Style::new().fg(Color::Red)));
+        }
         if left.is_empty() {
             if self.building.load(Ordering::Relaxed) {
                 left.push(Span::styled(
@@ -444,7 +462,7 @@ impl App {
             }
         }
         f.render_widget(Paragraph::new(Line::from(left)), bottom);
-        let hints = " ⏎ open  ^O reveal  ^Y copy  ^E edit  ^P look  ^D cd  esc ";
+        let hints = " ⏎ open  ^O reveal  ^Y copy  ^E edit  ^P look  ^D cd  ^S sort  esc ";
         let hw = hints.width() as u16;
         if bottom.width > hw + 50 {
             let r = Rect { x: bottom.x + bottom.width - hw, width: hw, ..bottom };

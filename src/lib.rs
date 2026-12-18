@@ -3,7 +3,7 @@ pub mod crawl;
 pub mod fuzzy;
 pub mod fsevents;
 pub mod index;
-pub mod search;
+pub mod query;
 pub mod snapshot;
 pub mod tui;
 pub mod view;

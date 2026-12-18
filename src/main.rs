@@ -11,7 +11,8 @@ use seek::config::Config;
 use seek::crawl::{JwalkCrawler, build_index};
 use seek::index::Index;
 use seek::watch::{self, Engine, Options, Origin};
-use seek::{search, snapshot};
+use seek::fuzzy::{self, Sort};
+use seek::snapshot;
 
 #[derive(Parser)]
 #[command(name = "seek", version, about = "Instant file-name search for macOS")]
@@ -27,6 +28,9 @@ struct Cli {
     /// Stop after N results
     #[arg(short = 'n', long)]
     limit: Option<usize>,
+    /// Order of results: score, modified, size, name
+    #[arg(long, default_value = "score", value_parser = parse_sort)]
+    sort: Sort,
     /// Report load / search timings on stderr
     #[arg(long)]
     timings: bool,
@@ -39,7 +43,7 @@ struct Cli {
     /// Snapshot file (default ~/Library/Caches/seek/index.rkyv)
     #[arg(long, global = true, hide = true)]
     snapshot: Option<PathBuf>,
-    /// Search terms
+    /// Search terms and filters, e.g. `ext:pdf dm:7d spert` (see README)
     query: Vec<String>,
 }
 
@@ -56,6 +60,11 @@ enum Cmd {
     },
     /// Keep the index live in the foreground and log every change (Ctrl-C saves and exits)
     Watch,
+    /// Print shell integration (the `s` function: Ctrl-D cds into the folder)
+    Shell {
+        /// Shell name (fish)
+        shell: String,
+    },
     /// Measure keystroke-to-render latency headlessly
     #[command(hide = true)]
     Bench {
@@ -91,6 +100,13 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Watch) => watch_mode(&config, &snap),
+        Some(Cmd::Shell { ref shell }) => match shell.as_str() {
+            "fish" => {
+                print!("{}", include_str!("../shell/s.fish"));
+                Ok(())
+            }
+            other => anyhow::bail!("no integration for {other:?} yet (supported: fish)"),
+        },
         Some(Cmd::Bench { width, height, ref queries }) => bench_mode(&config, &snap, queries, width, height),
         None if cli.print => print_mode(&cli, &config, &snap),
         None => ui_mode(&cli, &config, &snap),
@@ -154,10 +170,18 @@ fn print_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
             None => owned.as_ref().expect("snapshot index"),
         };
         let t2 = Instant::now();
-        let hits = search::Simple::new(&cli.query).run(index);
+        let query = cli.query.join(" ");
+        let mut results = fuzzy::search(index, 0, &query, cli.sort, 1, &mut None, &|| false)
+            .expect("an uncancelled search returns results");
+        for e in &results.errors {
+            eprintln!("seek: {e} (ignored)");
+        }
+        let n = results.len().min(cli.limit.unwrap_or(usize::MAX));
+        results.ensure_sorted(n, index);
         let t_search = t2.elapsed();
+        let hits: Vec<u32> = results.items[..n].iter().map(|m| m.idx).collect();
         write_paths(cli, index, &hits)?;
-        (hits.len(), index.len(), t_search)
+        (results.len(), index.len(), t_search)
     };
 
     if let Some(e) = engine {
@@ -189,7 +213,7 @@ fn write_paths(cli: &Cli, index: &Index, hits: &[u32]) -> Result<()> {
     let mut out = BufWriter::with_capacity(1 << 16, stdout.lock());
     let sep = if cli.null { b'\0' } else { b'\n' };
     let mut buf = Vec::with_capacity(256);
-    for &idx in hits.iter().take(cli.limit.unwrap_or(usize::MAX)) {
+    for &idx in hits {
         index.full_path_into(idx, &mut buf);
         buf.push(sep);
         if let Err(e) = out.write_all(&buf) {
@@ -362,4 +386,8 @@ fn ago(secs: u64) -> String {
         3600..86400 => format!("{}h", secs / 3600),
         _ => format!("{}d", secs / 86400),
     }
+}
+
+fn parse_sort(s: &str) -> Result<Sort, String> {
+    Sort::parse(s).ok_or_else(|| format!("unknown sort {s:?} (score, modified, size, name)"))
 }
