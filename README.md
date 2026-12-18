@@ -20,7 +20,8 @@ seek index --rebuild     # first full index (a few seconds); later starts load t
 seek                     # search
 ```
 
-Then add the `s` shell function (below) and, optionally, a Ghostty hotkey.
+Then add the `s` shell function (below) and, optionally, a Ghostty hotkey and the
+background daemon (below).
 
 ### Full Disk Access
 
@@ -154,6 +155,34 @@ Changing `roots`, `cloud_roots` or the exclusions rebuilds the index on the next
 iCloud app folders next to `com~apple~CloudDocs` (e.g. `iCloud~md~obsidian`) are not
 indexed unless you add `"~/Library/Mobile Documents"` to `cloud_roots`.
 
+## Background daemon (optional)
+
+Without a daemon, every `seek` loads the snapshot (~10–25 ms at 590k entries) and
+replays the FSEvents changes since it was saved. The daemon keeps the index in memory
+and up to date all the time; `seek`, `seek --print` and `seek index --rebuild` use it
+automatically when it runs, and fall back to working alone when it does not.
+
+```sh
+seek daemon install     # LaunchAgent: start now and at every login, restart if it crashes
+seek daemon status      # running?, memory, entries, skipped folders, activity
+seek daemon stop        # save and exit (stays stopped until the next login)
+seek daemon uninstall   # stop it and remove the LaunchAgent
+seek daemon             # run it in the foreground instead (Ctrl-C saves and exits)
+```
+
+- The LaunchAgent is `~/Library/LaunchAgents/local.seek.daemon.plist`; it runs the
+  `seek` binary you installed it with (run `seek daemon install` again after moving or
+  updating it). Its log is `~/Library/Logs/seek.log`.
+- It listens on `~/Library/Caches/seek/daemon.sock` (owner-only, `0600`).
+  `SEEK_SOCKET` overrides the path; `--no-daemon` or `SEEK_NO_DAEMON=1` searches in
+  the calling process instead.
+- **Full Disk Access.** Started by launchd, the daemon is not a child of your
+  terminal, so the terminal's Full Disk Access does not cover it: add the `seek`
+  binary itself (`seek daemon status` prints its path), then `seek index --rebuild`.
+  A rebuilt binary may need to be added again.
+- A `seek` with a different config (`--config`) does not use a daemon that indexes
+  another one; it says so and searches alone.
+
 ## Commands
 
 ```sh
@@ -186,6 +215,12 @@ The snapshot lives in `~/Library/Caches/seek/index.rkyv`. Deleting it forces a r
 - **Search.** Scoring is nucleo-matcher's (the matcher Helix uses), run in parallel
   straight over the name buffer. Only the rows on screen are sorted. Typing more
   letters re-checks only the previous matches. Filters run before scoring.
+- **Daemon.** Length-prefixed JSON over a Unix socket. The UI asks for one window of
+  rows (query, sort, offset, count) and gets them ready to draw; each client gets its
+  own search thread and refinement state over the shared index, and the daemon pushes
+  a fresh window when the index changes under it. `--print` streams the paths.
+  `index --rebuild` crawls a new index while the old one keeps answering, swaps it in
+  and replays the FSEvents changes made during the crawl.
 - The UI draws on stderr, so stdout carries only the `Ctrl-D` folder.
 
 ## Performance
@@ -198,14 +233,18 @@ MacBook Pro M5 (10 cores), APFS, measured with the release build.
 | Start to first result (load snapshot, replay FSEvents, search) | ~16 ms |
 | Keystroke to rendered results, real terminal, p95 | 14 ms at 590k entries · 24 ms at 1.69M |
 | New file visible in the index | ~100 ms after it is written |
-| Idle CPU (UI open or `seek watch`) | 0% |
+| Idle CPU (UI open, `seek watch` or the daemon) | 0% |
 | Memory with the UI open | 45–66 MB at 590k entries · ~165 MB at 1.69M |
+| With the daemon: `seek --print -n 1` (whole process) | 11 ms (alone: 29 ms) at 1.64M entries |
+| With the daemon: keystroke p95 (headless bench) | 14.6 ms (in-process: 14.7 ms) at 1.64M |
+| With the daemon: memory | daemon 30–100 MB at 590k (a rebuild leaves its crawl buffers cached) · 170–190 MB at 1.64M; each `seek` ~6 MB |
 | Snapshot size | ~40 bytes per entry (23 MB for 590k) |
 
 `fd` reads only names; seek also gets size, date and the cloud flag for every entry.
 The readdir + `lstat` crawler (`crawler = "jwalk"`) takes 1.7–1.9 s for the same index.
 
-`seek bench QUERY…` (hidden) replays typing headlessly and prints latency percentiles;
+`seek bench [--daemon] QUERY…` (hidden) replays typing headlessly and prints latency
+percentiles;
 `SEEK_TRACE=1 seek` prints the real keystroke-to-render latencies on exit.
 
 ## Development

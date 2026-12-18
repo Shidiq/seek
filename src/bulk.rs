@@ -195,7 +195,13 @@ pub struct BulkCrawler {
 
 impl BulkCrawler {
     pub fn new(threads: usize) -> Self {
-        BulkCrawler { threads: if threads == 0 { default_threads() } else { threads } }
+        BulkCrawler {
+            threads: if threads == 0 {
+                default_threads()
+            } else {
+                threads
+            },
+        }
     }
 }
 

@@ -69,6 +69,8 @@ pub struct Shared {
     pub index: RwLock<Index>,
     /// Bumped after every batch that changed the index.
     pub generation: AtomicU64,
+    /// Bumped when the index is replaced by another one (entry ids change meaning).
+    pub epoch: AtomicU64,
     pub status: Mutex<Status>,
 }
 
@@ -77,8 +79,18 @@ impl Shared {
         Shared {
             index: RwLock::new(index),
             generation: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             status: Mutex::new(Status::default()),
         }
+    }
+
+    /// Swap in another index (a rebuild). Results computed on the old one are void.
+    pub fn replace(&self, index: Index) -> Index {
+        let mut guard = self.index.write().expect("index lock");
+        let old = std::mem::replace(&mut *guard, index);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        old
     }
 }
 
