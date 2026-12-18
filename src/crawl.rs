@@ -45,7 +45,13 @@ pub struct CrawlReport {
 pub trait Crawler: Send + Sync {
     /// Crawl everything below `dir` and attach it under `attach_to`, which must be the
     /// index entry for `dir` itself.
-    fn crawl(&self, dir: &Path, attach_to: u32, rules: &Arc<Rules>, sink: &mut dyn CrawlSink) -> CrawlReport;
+    fn crawl(
+        &self,
+        dir: &Path,
+        attach_to: u32,
+        rules: &Arc<Rules>,
+        sink: &mut dyn CrawlSink,
+    ) -> CrawlReport;
 }
 
 pub struct JwalkCrawler {
@@ -74,7 +80,13 @@ impl ClientState for State {
 }
 
 impl Crawler for JwalkCrawler {
-    fn crawl(&self, dir: &Path, attach_to: u32, rules: &Arc<Rules>, sink: &mut dyn CrawlSink) -> CrawlReport {
+    fn crawl(
+        &self,
+        dir: &Path,
+        attach_to: u32,
+        rules: &Arc<Rules>,
+        sink: &mut dyn CrawlSink,
+    ) -> CrawlReport {
         let rules = Arc::clone(rules);
         let walk = WalkDirGeneric::<State>::new(dir)
             .skip_hidden(false)
@@ -150,7 +162,8 @@ impl Crawler for JwalkCrawler {
 }
 
 fn is_denied(err: &jwalk::Error) -> bool {
-    err.io_error().is_some_and(|io| io.kind() == io::ErrorKind::PermissionDenied)
+    err.io_error()
+        .is_some_and(|io| io.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Result of a full index build.
@@ -162,7 +175,11 @@ pub struct BuildReport {
 }
 
 /// Build a fresh index of every configured root.
-pub fn build_index(config: &Config, crawler: &dyn Crawler, progress: impl FnMut(&Path)) -> (Index, BuildReport) {
+pub fn build_index(
+    config: &Config,
+    crawler: &dyn Crawler,
+    progress: impl FnMut(&Path),
+) -> (Index, BuildReport) {
     let lock = RwLock::new(Index::new());
     let report = build_shared(config, crawler, &lock, progress);
     (lock.into_inner().expect("index lock"), report)
@@ -182,10 +199,17 @@ pub fn build_shared(
     let event_id = crate::fsevents::current_event_id();
     let rules = Arc::new(config.rules());
     *index.write().expect("index lock") = Index::new();
-    let mut report = BuildReport { entries: 0, skipped: vec![], errors: 0, elapsed: Duration::ZERO };
+    let mut report = BuildReport {
+        entries: 0,
+        skipped: vec![],
+        errors: 0,
+        elapsed: Duration::ZERO,
+    };
     for root in config.resolved_roots() {
         progress(&root.path);
-        let Ok(m) = std::fs::symlink_metadata(&root.path) else { continue };
+        let Ok(m) = std::fs::symlink_metadata(&root.path) else {
+            continue;
+        };
         let ridx = {
             let mut ix = index.write().expect("index lock");
             let ridx = ix.add_root(&root.path, &Meta::from_metadata(&m), root.cloud);
@@ -205,7 +229,11 @@ pub fn build_shared(
     ix.built_unix = crate::now_unix();
     ix.crawl_ms = report.elapsed.as_millis() as u64;
     ix.config_hash = config.index_hash();
-    ix.skipped = report.skipped.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    ix.skipped = report
+        .skipped
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     ix.names.drop_table();
     report
 }
@@ -215,7 +243,10 @@ struct LockedSink<'a>(&'a RwLock<Index>);
 
 impl CrawlSink for LockedSink<'_> {
     fn entry(&mut self, parent: u32, name: &[u8], meta: &Meta) -> u32 {
-        self.0.write().expect("index lock").add_child(parent, name, meta)
+        self.0
+            .write()
+            .expect("index lock")
+            .add_child(parent, name, meta)
     }
     fn unreadable(&mut self, idx: Option<u32>, path: &Path) {
         self.0.write().expect("index lock").unreadable(idx, path);

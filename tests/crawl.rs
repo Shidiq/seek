@@ -8,11 +8,26 @@ use seek::crawl::{Crawler, JwalkCrawler, build_index};
 use seek::index::{Index, Meta, flag};
 
 fn tree(root: &Path) {
-    for d in ["a/b/c", "proj/.git/objects", "proj/node_modules/x", "proj/src", "excluded/deep", ".hidden"] {
+    for d in [
+        "a/b/c",
+        "proj/.git/objects",
+        "proj/node_modules/x",
+        "proj/src",
+        "excluded/deep",
+        ".hidden",
+    ] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
-    for f in ["a/one.txt", "a/b/two.pdf", "a/b/c/three.md", "proj/src/main.rs", "proj/.git/HEAD",
-              "proj/node_modules/x/i.js", "excluded/deep/no.txt", ".hidden/yes.txt"] {
+    for f in [
+        "a/one.txt",
+        "a/b/two.pdf",
+        "a/b/c/three.md",
+        "proj/src/main.rs",
+        "proj/.git/HEAD",
+        "proj/node_modules/x/i.js",
+        "excluded/deep/no.txt",
+        ".hidden/yes.txt",
+    ] {
         fs::write(root.join(f), b"hello").unwrap();
     }
     std::os::unix::fs::symlink(root.join("a"), root.join("link-to-a")).unwrap();
@@ -20,7 +35,14 @@ fn tree(root: &Path) {
 
 fn crawl(root: &Path, rules: Rules) -> (Index, seek::crawl::CrawlReport) {
     let mut ix = Index::new();
-    let r = ix.add_root(root, &Meta { is_dir: true, ..Default::default() }, false);
+    let r = ix.add_root(
+        root,
+        &Meta {
+            is_dir: true,
+            ..Default::default()
+        },
+        false,
+    );
     let rep = JwalkCrawler::new(4).crawl(root, r, &Arc::new(rules), &mut ix);
     (ix, rep)
 }
@@ -35,7 +57,10 @@ fn crawl_builds_tree_with_exclusions() {
     let (ix, rep) = crawl(&root, rules);
 
     assert!(ix.lookup(&root.join("a/b/c/three.md")).is_some());
-    assert!(ix.lookup(&root.join(".hidden/yes.txt")).is_some(), "hidden files are indexed");
+    assert!(
+        ix.lookup(&root.join(".hidden/yes.txt")).is_some(),
+        "hidden files are indexed"
+    );
     assert!(ix.lookup(&root.join("proj/src/main.rs")).is_some());
     assert!(ix.lookup(&root.join("proj/.git")).is_none());
     assert!(ix.lookup(&root.join("proj/node_modules")).is_none());
@@ -65,7 +90,10 @@ fn unreadable_folder_is_skipped_not_fatal() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(rep.skipped, vec![locked.clone()]);
-    assert!(ix.lookup(&locked).is_some(), "the folder itself is still listed");
+    assert!(
+        ix.lookup(&locked).is_some(),
+        "the folder itself is still listed"
+    );
     assert!(ix.lookup(&root.join("a/one.txt")).is_some());
 }
 

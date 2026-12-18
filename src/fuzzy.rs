@@ -7,9 +7,9 @@
 //! (plus entries added since). A newer query cancels a running scan. Filters from
 //! the query language (`ext:`, `dm:`, …) run before scoring.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,10 @@ impl Sort {
 }
 
 fn by_score(a: &Match, b: &Match) -> std::cmp::Ordering {
-    b.score.cmp(&a.score).then(a.len.cmp(&b.len)).then(a.idx.cmp(&b.idx))
+    b.score
+        .cmp(&a.score)
+        .then(a.len.cmp(&b.len))
+        .then(a.idx.cmp(&b.idx))
 }
 
 fn compare(sort: Sort, ix: &Index, a: &Match, b: &Match) -> std::cmp::Ordering {
@@ -100,7 +103,9 @@ fn compare(sort: Sort, ix: &Index, a: &Match, b: &Match) -> std::cmp::Ordering {
         Sort::Size => eb.size.cmp(&ea.size).then_with(|| by_score(a, b)),
         Sort::Name => {
             let lower = |n: &[u8]| n.iter().map(u8::to_ascii_lowercase).collect::<Vec<u8>>();
-            lower(ix.name(a.idx)).cmp(&lower(ix.name(b.idx))).then(a.idx.cmp(&b.idx))
+            lower(ix.name(a.idx))
+                .cmp(&lower(ix.name(b.idx)))
+                .then(a.idx.cmp(&b.idx))
         }
     }
 }
@@ -181,7 +186,11 @@ impl Results {
             return;
         }
         self.sort = sort;
-        self.sorted = if self.keeps_index_order() { self.items.len() } else { 0 };
+        self.sorted = if self.keeps_index_order() {
+            self.items.len()
+        } else {
+            0
+        };
     }
 
     /// Without fuzzy terms, "best match" means index order (folder by folder).
@@ -226,7 +235,13 @@ fn scan(
     let parts: Vec<Option<(Vec<Match>, usize)>> = (0..chunks)
         .into_par_iter()
         .map_init(
-            || (Matcher::new(cfg.clone()), Vec::<char>::new(), Vec::<u8>::new()),
+            || {
+                (
+                    Matcher::new(cfg.clone()),
+                    Vec::<char>::new(),
+                    Vec::<u8>::new(),
+                )
+            },
             |(matcher, buf, path_buf), c| {
                 if cancel() {
                     return None;
@@ -250,7 +265,11 @@ fn scan(
                     }
                     let name = ix.name(i);
                     if empty {
-                        out.push(Match { score: 0, len: name.len() as u32, idx: i });
+                        out.push(Match {
+                            score: 0,
+                            len: name.len() as u32,
+                            idx: i,
+                        });
                         continue;
                     }
                     let lossy;
@@ -262,7 +281,11 @@ fn scan(
                         }
                     };
                     if let Some(score) = pattern.score(Utf32Str::new(s, buf), matcher) {
-                        out.push(Match { score, len: name.len() as u32, idx: i });
+                        out.push(Match {
+                            score,
+                            len: name.len() as u32,
+                            idx: i,
+                        });
                     }
                 }
                 Some((out, live))
@@ -270,7 +293,10 @@ fn scan(
         )
         .collect();
     let mut live = 0;
-    let total: usize = parts.iter().map(|p| p.as_ref().map_or(0, |(v, _)| v.len())).sum();
+    let total: usize = parts
+        .iter()
+        .map(|p| p.as_ref().map_or(0, |(v, _)| v.len()))
+        .sum();
     items.reserve(total);
     for p in parts {
         let (v, l) = p?;
@@ -334,9 +360,26 @@ pub fn search_into(
     });
     let live = match refine {
         Some(p) => {
-            scan(ix, &pattern, &filters, 0..0, Some(&p.ids), cancel, &mut items)?;
+            scan(
+                ix,
+                &pattern,
+                &filters,
+                0..0,
+                Some(&p.ids),
+                cancel,
+                &mut items,
+            )?;
             // Entries appended since (e.g. while the first crawl streams in).
-            p.live + scan(ix, &pattern, &filters, p.index_len..len, None, cancel, &mut items)?
+            p.live
+                + scan(
+                    ix,
+                    &pattern,
+                    &filters,
+                    p.index_len..len,
+                    None,
+                    cancel,
+                    &mut items,
+                )?
         }
         None => scan(ix, &pattern, &filters, 0..len, None, cancel, &mut items)?,
     };
@@ -412,11 +455,16 @@ impl Searcher {
                     }
                     let cancel = || lat.load(Ordering::Acquire) != req.seq;
                     // Reuse the largest returned buffer; drop the rest.
-                    let buf = spare_rx.try_iter().max_by_key(Vec::capacity).unwrap_or_default();
+                    let buf = spare_rx
+                        .try_iter()
+                        .max_by_key(Vec::capacity)
+                        .unwrap_or_default();
                     let out = pool.install(|| {
                         let ix = shared.index.read().expect("index lock");
                         let generation = shared.generation.load(Ordering::Acquire);
-                        search_into(&ix, generation, &req.query, req.sort, req.seq, &mut prev, &cancel, buf)
+                        search_into(
+                            &ix, generation, &req.query, req.sort, req.seq, &mut prev, &cancel, buf,
+                        )
                     });
                     if let Some(r) = out {
                         if rtx.send(r).is_err() {
@@ -427,14 +475,24 @@ impl Searcher {
                 }
             })
             .expect("spawn search thread");
-        Searcher { tx: Some(tx), spare, results, latest, thread: Some(thread) }
+        Searcher {
+            tx: Some(tx),
+            spare,
+            results,
+            latest,
+            thread: Some(thread),
+        }
     }
 
     /// Start a search; returns its sequence number.
     pub fn submit(&self, query: &str, sort: Sort) -> u64 {
         let seq = self.latest.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Req { seq, query: query.to_string(), sort });
+            let _ = tx.send(Req {
+                seq,
+                query: query.to_string(),
+                sort,
+            });
         }
         seq
     }
@@ -496,7 +554,14 @@ mod tests {
 
     fn index(names: &[&str]) -> Index {
         let mut ix = Index::new();
-        let r = ix.add_root(Path::new("/r"), &Meta { is_dir: true, ..Default::default() }, false);
+        let r = ix.add_root(
+            Path::new("/r"),
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+            false,
+        );
         for n in names {
             ix.add_child(r, n.as_bytes(), &Meta::default());
         }
@@ -504,14 +569,22 @@ mod tests {
     }
 
     fn names(ix: &Index, r: &mut Results) -> Vec<String> {
-        (0..r.len()).map(|i| String::from_utf8_lossy(ix.name(r.get(i, ix).unwrap().idx)).into_owned()).collect()
+        (0..r.len())
+            .map(|i| String::from_utf8_lossy(ix.name(r.get(i, ix).unwrap().idx)).into_owned())
+            .collect()
     }
 
     const NO: &(dyn Fn() -> bool + Sync) = &|| false;
 
     #[test]
     fn ranks_prefix_and_short_names_first() {
-        let ix = index(&["notes-report.md", "report.pdf", "my_report_final_v2.pdf", "unrelated.txt", "rpt.doc"]);
+        let ix = index(&[
+            "notes-report.md",
+            "report.pdf",
+            "my_report_final_v2.pdf",
+            "unrelated.txt",
+            "rpt.doc",
+        ]);
         let mut r = search(&ix, 0, "report", Sort::Score, 1, &mut None, NO).unwrap();
         let n = names(&ix, &mut r);
         assert_eq!(n[0], "report.pdf");
@@ -521,7 +594,9 @@ mod tests {
 
     #[test]
     fn refinement_equals_full_search() {
-        let words: Vec<String> = (0..50_000).map(|i| format!("file_{i}_{}.txt", ["ab", "cd", "abc"][i % 3])).collect();
+        let words: Vec<String> = (0..50_000)
+            .map(|i| format!("file_{i}_{}.txt", ["ab", "cd", "abc"][i % 3]))
+            .collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let ix = index(&refs);
         let mut prev = None;
@@ -567,7 +642,9 @@ mod tests {
 
     #[test]
     fn lazy_sort_matches_full_sort() {
-        let words: Vec<String> = (0..5_000).map(|i| format!("{}x{}", "a".repeat(i % 7), i)).collect();
+        let words: Vec<String> = (0..5_000)
+            .map(|i| format!("{}x{}", "a".repeat(i % 7), i))
+            .collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let ix = index(&refs);
         let mut r = search(&ix, 0, "ax", Sort::Score, 1, &mut None, NO).unwrap();
@@ -591,13 +668,36 @@ mod tests {
     #[test]
     fn filters_narrow_and_refine() {
         let mut ix = Index::new();
-        let r = ix.add_root(Path::new("/r"), &Meta { is_dir: true, ..Default::default() }, false);
-        for (n, size) in [("a.pdf", 10), ("b.pdf", 5_000_000), ("ab.txt", 1), ("abc.pdf", 7)] {
-            ix.add_child(r, n.as_bytes(), &Meta { size, ..Default::default() });
+        let r = ix.add_root(
+            Path::new("/r"),
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+            false,
+        );
+        for (n, size) in [
+            ("a.pdf", 10),
+            ("b.pdf", 5_000_000),
+            ("ab.txt", 1),
+            ("abc.pdf", 7),
+        ] {
+            ix.add_child(
+                r,
+                n.as_bytes(),
+                &Meta {
+                    size,
+                    ..Default::default()
+                },
+            );
         }
         let mut prev = None;
         let mut r1 = search(&ix, 0, "ext:pdf", Sort::Score, 1, &mut prev, NO).unwrap();
-        assert_eq!(names(&ix, &mut r1), vec!["a.pdf", "b.pdf", "abc.pdf"], "index order");
+        assert_eq!(
+            names(&ix, &mut r1),
+            vec!["a.pdf", "b.pdf", "abc.pdf"],
+            "index order"
+        );
         // Fuzzy text after unchanged filters refines within the filtered set.
         let mut r2 = search(&ix, 0, "ext:pdf ab", Sort::Score, 2, &mut prev, NO).unwrap();
         assert_eq!(names(&ix, &mut r2), vec!["abc.pdf"]);
@@ -610,16 +710,44 @@ mod tests {
     #[test]
     fn sort_modes() {
         let mut ix = Index::new();
-        let r = ix.add_root(Path::new("/r"), &Meta { is_dir: true, ..Default::default() }, false);
-        for (n, size, mtime) in [("Beta.md", 30, 100), ("alpha.md", 10, 300), ("gamma.md", 20, 200)] {
-            ix.add_child(r, n.as_bytes(), &Meta { size, mtime, ..Default::default() });
+        let r = ix.add_root(
+            Path::new("/r"),
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+            false,
+        );
+        for (n, size, mtime) in [
+            ("Beta.md", 30, 100),
+            ("alpha.md", 10, 300),
+            ("gamma.md", 20, 200),
+        ] {
+            ix.add_child(
+                r,
+                n.as_bytes(),
+                &Meta {
+                    size,
+                    mtime,
+                    ..Default::default()
+                },
+            );
         }
         let mut res = search(&ix, 0, "md", Sort::Modified, 1, &mut None, NO).unwrap();
-        assert_eq!(names(&ix, &mut res), vec!["alpha.md", "gamma.md", "Beta.md"]);
+        assert_eq!(
+            names(&ix, &mut res),
+            vec!["alpha.md", "gamma.md", "Beta.md"]
+        );
         res.set_sort(Sort::Size);
-        assert_eq!(names(&ix, &mut res), vec!["Beta.md", "gamma.md", "alpha.md"]);
+        assert_eq!(
+            names(&ix, &mut res),
+            vec!["Beta.md", "gamma.md", "alpha.md"]
+        );
         res.set_sort(Sort::Name);
-        assert_eq!(names(&ix, &mut res), vec!["alpha.md", "Beta.md", "gamma.md"]);
+        assert_eq!(
+            names(&ix, &mut res),
+            vec!["alpha.md", "Beta.md", "gamma.md"]
+        );
         assert_eq!(Sort::Name.next(), Sort::Score);
     }
 }

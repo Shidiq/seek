@@ -1,7 +1,7 @@
 pub mod config;
 pub mod crawl;
-pub mod fuzzy;
 pub mod fsevents;
+pub mod fuzzy;
 pub mod index;
 pub mod query;
 pub mod snapshot;
@@ -14,4 +14,3 @@ pub fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
-

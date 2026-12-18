@@ -144,7 +144,12 @@ impl Names {
             self.rebuild_table();
         }
         let hash = self.hasher.hash_one(name);
-        let Names { bytes, offsets, table, hasher } = self;
+        let Names {
+            bytes,
+            offsets,
+            table,
+            hasher,
+        } = self;
         let get = |id: u32| {
             let i = id as usize;
             &bytes[offsets[i] as usize..offsets[i + 1] as usize]
@@ -236,7 +241,10 @@ pub struct Counts {
 
 impl Index {
     pub fn new() -> Self {
-        Index { version: FORMAT_VERSION, ..Default::default() }
+        Index {
+            version: FORMAT_VERSION,
+            ..Default::default()
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -380,10 +388,12 @@ impl Index {
     pub fn find_child_ci(&self, parent: u32, name: &[u8]) -> Option<u32> {
         self.find_child(parent, name).or_else(|| {
             if name.is_ascii() {
-                self.children(parent).find(|&c| self.name(c).eq_ignore_ascii_case(name))
+                self.children(parent)
+                    .find(|&c| self.name(c).eq_ignore_ascii_case(name))
             } else {
                 let want = String::from_utf8_lossy(name).to_lowercase();
-                self.children(parent).find(|&c| String::from_utf8_lossy(self.name(c)).to_lowercase() == want)
+                self.children(parent)
+                    .find(|&c| String::from_utf8_lossy(self.name(c)).to_lowercase() == want)
             }
         })
     }
@@ -403,8 +413,10 @@ impl Index {
         let mut stats = MergeStats::default();
         let mut stack = vec![(idx, src_idx)];
         while let Some((mi, si)) = stack.pop() {
-            let mut existing: std::collections::HashMap<Vec<u8>, u32> =
-                self.children(mi).map(|c| (self.name(c).to_vec(), c)).collect();
+            let mut existing: std::collections::HashMap<Vec<u8>, u32> = self
+                .children(mi)
+                .map(|c| (self.name(c).to_vec(), c))
+                .collect();
             let mut child = src.entries[si as usize].first_child;
             while child != NONE {
                 let ci = child;
@@ -639,10 +651,17 @@ mod tests {
     use super::*;
 
     fn dir() -> Meta {
-        Meta { is_dir: true, ..Default::default() }
+        Meta {
+            is_dir: true,
+            ..Default::default()
+        }
     }
     fn file(size: u64) -> Meta {
-        Meta { size, mtime: 1_700_000_000, ..Default::default() }
+        Meta {
+            size,
+            mtime: 1_700_000_000,
+            ..Default::default()
+        }
     }
 
     fn sample() -> (Index, u32) {
@@ -664,7 +683,9 @@ mod tests {
     #[test]
     fn lookup_and_full_path() {
         let (ix, _) = sample();
-        let p = ix.lookup(Path::new("/Users/me/code/spert/main.py")).unwrap();
+        let p = ix
+            .lookup(Path::new("/Users/me/code/spert/main.py"))
+            .unwrap();
         assert_eq!(ix.full_path(p), "/Users/me/code/spert/main.py");
         assert_eq!(ix.entry(p).size, 5);
         assert!(ix.lookup(Path::new("/Users/me/code/nope")).is_none());
@@ -689,16 +710,27 @@ mod tests {
     fn insert_via_path() {
         let (mut ix, _) = sample();
         let m = file(42);
-        let idx = ix.upsert_path(Path::new("/Users/me/Documents/new.txt"), &m).unwrap();
-        assert_eq!(ix.lookup(Path::new("/Users/me/Documents/new.txt")), Some(idx));
+        let idx = ix
+            .upsert_path(Path::new("/Users/me/Documents/new.txt"), &m)
+            .unwrap();
+        assert_eq!(
+            ix.lookup(Path::new("/Users/me/Documents/new.txt")),
+            Some(idx)
+        );
         // Upsert again updates instead of duplicating.
         let m2 = file(99);
-        assert_eq!(ix.upsert_path(Path::new("/Users/me/Documents/new.txt"), &m2), Some(idx));
+        assert_eq!(
+            ix.upsert_path(Path::new("/Users/me/Documents/new.txt"), &m2),
+            Some(idx)
+        );
         assert_eq!(ix.entry(idx).size, 99);
         let docs = ix.lookup(Path::new("/Users/me/Documents")).unwrap();
         assert_eq!(ix.children(docs).count(), 2);
         // Unknown parent: refused.
-        assert!(ix.upsert_path(Path::new("/Users/me/missing/x"), &m).is_none());
+        assert!(
+            ix.upsert_path(Path::new("/Users/me/missing/x"), &m)
+                .is_none()
+        );
     }
 
     #[test]
@@ -707,13 +739,22 @@ mod tests {
         let before = ix.counts().live;
         assert!(ix.remove_path(Path::new("/Users/me/code")));
         assert!(ix.lookup(Path::new("/Users/me/code")).is_none());
-        assert!(ix.lookup(Path::new("/Users/me/code/spert/main.py")).is_none());
+        assert!(
+            ix.lookup(Path::new("/Users/me/code/spert/main.py"))
+                .is_none()
+        );
         assert_eq!(ix.counts().live, before - 3);
         assert_eq!(ix.counts().deleted, 3);
         // Sibling untouched.
-        assert!(ix.lookup(Path::new("/Users/me/Documents/report.pdf")).is_some());
+        assert!(
+            ix.lookup(Path::new("/Users/me/Documents/report.pdf"))
+                .is_some()
+        );
         // Re-create after delete.
-        assert!(ix.upsert_path(Path::new("/Users/me/code"), &dir()).is_some());
+        assert!(
+            ix.upsert_path(Path::new("/Users/me/code"), &dir())
+                .is_some()
+        );
         assert!(ix.lookup(Path::new("/Users/me/code/spert")).is_none());
     }
 
@@ -721,11 +762,19 @@ mod tests {
     fn rename_and_move() {
         let (mut ix, _) = sample();
         let id = ix.lookup(Path::new("/Users/me/code/spert")).unwrap();
-        assert!(ix.rename_path(Path::new("/Users/me/code/spert"), Path::new("/Users/me/Documents/spert-v2")));
-        assert_eq!(ix.lookup(Path::new("/Users/me/Documents/spert-v2")), Some(id));
+        assert!(ix.rename_path(
+            Path::new("/Users/me/code/spert"),
+            Path::new("/Users/me/Documents/spert-v2")
+        ));
+        assert_eq!(
+            ix.lookup(Path::new("/Users/me/Documents/spert-v2")),
+            Some(id)
+        );
         assert!(ix.lookup(Path::new("/Users/me/code/spert")).is_none());
         // Children follow the move.
-        let main = ix.lookup(Path::new("/Users/me/Documents/spert-v2/main.py")).unwrap();
+        let main = ix
+            .lookup(Path::new("/Users/me/Documents/spert-v2/main.py"))
+            .unwrap();
         assert_eq!(ix.full_path(main), "/Users/me/Documents/spert-v2/main.py");
         let code = ix.lookup(Path::new("/Users/me/code")).unwrap();
         assert_eq!(ix.children(code).count(), 0);
@@ -734,9 +783,14 @@ mod tests {
     #[test]
     fn rename_over_existing_replaces_it() {
         let (mut ix, _) = sample();
-        ix.upsert_path(Path::new("/Users/me/Documents/a.txt"), &file(1)).unwrap();
-        ix.upsert_path(Path::new("/Users/me/Documents/b.txt"), &file(2)).unwrap();
-        assert!(ix.rename_path(Path::new("/Users/me/Documents/a.txt"), Path::new("/Users/me/Documents/b.txt")));
+        ix.upsert_path(Path::new("/Users/me/Documents/a.txt"), &file(1))
+            .unwrap();
+        ix.upsert_path(Path::new("/Users/me/Documents/b.txt"), &file(2))
+            .unwrap();
+        assert!(ix.rename_path(
+            Path::new("/Users/me/Documents/a.txt"),
+            Path::new("/Users/me/Documents/b.txt")
+        ));
         let b = ix.lookup(Path::new("/Users/me/Documents/b.txt")).unwrap();
         assert_eq!(ix.entry(b).size, 1);
         let docs = ix.lookup(Path::new("/Users/me/Documents")).unwrap();
@@ -746,7 +800,9 @@ mod tests {
     #[test]
     fn dir_replaced_by_file_drops_children() {
         let (mut ix, _) = sample();
-        let id = ix.upsert_path(Path::new("/Users/me/code"), &file(7)).unwrap();
+        let id = ix
+            .upsert_path(Path::new("/Users/me/code"), &file(7))
+            .unwrap();
         assert!(!ix.entry(id).is_dir());
         assert!(ix.lookup(Path::new("/Users/me/code/spert")).is_none());
     }
@@ -758,9 +814,24 @@ mod tests {
         ix.add_child(home, b"Documents", &dir());
         let cloud = ix.add_root(Path::new("/Users/me/Library/CloudStorage"), &dir(), true);
         let g = ix.add_child(cloud, b"GoogleDrive", &dir());
-        let f = ix.add_child(g, b"x.pdf", &Meta { dataless: true, ..file(3) });
-        assert_eq!(ix.lookup(Path::new("/Users/me/Library/CloudStorage/GoogleDrive/x.pdf")), Some(f));
-        assert_eq!(ix.full_path(f), "/Users/me/Library/CloudStorage/GoogleDrive/x.pdf");
+        let f = ix.add_child(
+            g,
+            b"x.pdf",
+            &Meta {
+                dataless: true,
+                ..file(3)
+            },
+        );
+        assert_eq!(
+            ix.lookup(Path::new(
+                "/Users/me/Library/CloudStorage/GoogleDrive/x.pdf"
+            )),
+            Some(f)
+        );
+        assert_eq!(
+            ix.full_path(f),
+            "/Users/me/Library/CloudStorage/GoogleDrive/x.pdf"
+        );
         assert!(ix.entry(f).is_dataless());
         assert_eq!(ix.counts().dataless, 1);
     }
@@ -779,20 +850,43 @@ mod tests {
     }
 
     fn live_paths(ix: &Index) -> Vec<String> {
-        let mut v: Vec<String> =
-            (0..ix.len() as u32).filter(|&i| ix.entry(i).is_live()).map(|i| ix.full_path(i)).collect();
+        let mut v: Vec<String> = (0..ix.len() as u32)
+            .filter(|&i| ix.entry(i).is_live())
+            .map(|i| ix.full_path(i))
+            .collect();
         v.sort();
         v
     }
 
     #[test]
     fn merge_makes_trees_equal_and_keeps_ids() {
-        let (mut main, root) = build(&["a/", "a/keep.txt", "a/gone.txt", "b/", "b/x/", "b/x/y.txt", "swap"]);
+        let (mut main, root) = build(&[
+            "a/",
+            "a/keep.txt",
+            "a/gone.txt",
+            "b/",
+            "b/x/",
+            "b/x/y.txt",
+            "swap",
+        ]);
         let keep = main.lookup(Path::new("/r/a/keep.txt")).unwrap();
-        let (fresh, froot) = build(&["a/", "a/keep.txt", "a/new.txt", "b/", "swap/", "swap/in.txt", "c/", "c/d.txt"]);
+        let (fresh, froot) = build(&[
+            "a/",
+            "a/keep.txt",
+            "a/new.txt",
+            "b/",
+            "swap/",
+            "swap/in.txt",
+            "c/",
+            "c/d.txt",
+        ]);
         let st = main.merge_subtree(root, &fresh, froot);
         assert_eq!(live_paths(&main), live_paths(&fresh));
-        assert_eq!(main.lookup(Path::new("/r/a/keep.txt")), Some(keep), "unchanged entry keeps its id");
+        assert_eq!(
+            main.lookup(Path::new("/r/a/keep.txt")),
+            Some(keep),
+            "unchanged entry keeps its id"
+        );
         // removed: a/gone.txt, b/x (whole subtree counts once), file "swap" replaced by a folder.
         assert_eq!((st.added, st.removed), (5, 3), "{st:?}");
         // Merging again is a no-op.

@@ -41,18 +41,20 @@ pub fn load_valid(config: &Config, snap: &Path) -> std::result::Result<Index, St
     if ix.event_id == 0 {
         return Err("no event id".into());
     }
-    if let Some(r) = ix
-        .roots
-        .iter()
-        .find(|r| r.volume_uuid.is_some() && r.volume_uuid != fsevents::volume_uuid(Path::new(&r.path)))
-    {
+    if let Some(r) = ix.roots.iter().find(|r| {
+        r.volume_uuid.is_some() && r.volume_uuid != fsevents::volume_uuid(Path::new(&r.path))
+    }) {
         return Err(format!("FSEvents history reset for {}", r.path));
     }
     Ok(ix)
 }
 
 /// [`load_valid`], or crawl everything and save a fresh snapshot.
-pub fn load_or_build(config: &Config, snap: &Path, progress: impl FnMut(&Path)) -> Result<(Index, Origin)> {
+pub fn load_or_build(
+    config: &Config,
+    snap: &Path,
+    progress: impl FnMut(&Path),
+) -> Result<(Index, Origin)> {
     let reason = match load_valid(config, snap) {
         Ok(ix) => return Ok((ix, Origin::Snapshot)),
         Err(why) => why,
@@ -72,7 +74,11 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(index: Index) -> Self {
-        Shared { index: RwLock::new(index), generation: AtomicU64::new(0), status: Mutex::new(Status::default()) }
+        Shared {
+            index: RwLock::new(index),
+            generation: AtomicU64::new(0),
+            status: Mutex::new(Status::default()),
+        }
     }
 }
 
@@ -116,7 +122,10 @@ impl Options {
 enum Msg {
     Events(Vec<Event>),
     Rescan(PathBuf),
-    Save { event_id: Option<u64>, reply: Sender<Result<u64>> },
+    Save {
+        event_id: Option<u64>,
+        reply: Sender<Result<u64>>,
+    },
     Stop,
 }
 
@@ -161,12 +170,22 @@ impl Engine {
         let mut streams = Vec::new();
         for (root, _) in &roots {
             // Let FSEvents drop excluded subtrees (e.g. ~/Library) before they reach us.
-            let exclude: Vec<PathBuf> =
-                rules.exclude_paths.iter().filter(|p| p.starts_with(root) && *p != root).cloned().collect();
+            let exclude: Vec<PathBuf> = rules
+                .exclude_paths
+                .iter()
+                .filter(|p| p.starts_with(root) && *p != root)
+                .cloned()
+                .collect();
             let txc = tx.clone();
-            match Stream::start(std::slice::from_ref(root), &exclude, since, opts.latency.as_secs_f64(), move |b| {
-                let _ = txc.send(Msg::Events(b));
-            }) {
+            match Stream::start(
+                std::slice::from_ref(root),
+                &exclude,
+                since,
+                opts.latency.as_secs_f64(),
+                move |b| {
+                    let _ = txc.send(Msg::Events(b));
+                },
+            ) {
                 Ok(s) => {
                     if since.is_some() {
                         *replay.0.lock().expect("replay lock") += 1;
@@ -191,41 +210,57 @@ impl Engine {
             serial: JwalkCrawler::new(1),
             parallel: JwalkCrawler::new(config.crawl_threads),
         };
-        let applier = std::thread::Builder::new().name("seek-applier".into()).spawn(move || applier.run(rx))?;
+        let applier = std::thread::Builder::new()
+            .name("seek-applier".into())
+            .spawn(move || applier.run(rx))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let timer = {
-            let (stop, shared, tx, streams, replay) =
-                (Arc::clone(&stop), Arc::clone(&shared), tx.clone(), Arc::clone(&streams), Arc::clone(&replay));
-            let cloud: Vec<PathBuf> = roots.iter().filter(|(_, c)| *c).map(|(p, _)| p.clone()).collect();
+            let (stop, shared, tx, streams, replay) = (
+                Arc::clone(&stop),
+                Arc::clone(&shared),
+                tx.clone(),
+                Arc::clone(&streams),
+                Arc::clone(&replay),
+            );
+            let cloud: Vec<PathBuf> = roots
+                .iter()
+                .filter(|(_, c)| *c)
+                .map(|(p, _)| p.clone())
+                .collect();
             let saving = opts.snapshot.is_some();
-            std::thread::Builder::new().name("seek-timer".into()).spawn(move || {
-                let mut next_cloud = opts.cloud_rescan_every.map(|d| Instant::now() + d);
-                let mut next_save = opts.save_every.filter(|_| saving).map(|d| Instant::now() + d);
-                let mut saved_gen = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    // Woken early by `stop_threads` via unpark.
-                    std::thread::park_timeout(Duration::from_millis(500));
-                    let now = Instant::now();
-                    if let (Some(t), Some(every)) = (next_cloud, opts.cloud_rescan_every)
-                        && now >= t
-                    {
-                        for p in &cloud {
-                            let _ = tx.send(Msg::Rescan(p.clone()));
+            std::thread::Builder::new()
+                .name("seek-timer".into())
+                .spawn(move || {
+                    let mut next_cloud = opts.cloud_rescan_every.map(|d| Instant::now() + d);
+                    let mut next_save = opts
+                        .save_every
+                        .filter(|_| saving)
+                        .map(|d| Instant::now() + d);
+                    let mut saved_gen = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        // Woken early by `stop_threads` via unpark.
+                        std::thread::park_timeout(Duration::from_millis(500));
+                        let now = Instant::now();
+                        if let (Some(t), Some(every)) = (next_cloud, opts.cloud_rescan_every)
+                            && now >= t
+                        {
+                            for p in &cloud {
+                                let _ = tx.send(Msg::Rescan(p.clone()));
+                            }
+                            next_cloud = Some(now + every);
                         }
-                        next_cloud = Some(now + every);
-                    }
-                    if let (Some(t), Some(every)) = (next_save, opts.save_every)
-                        && now >= t
-                    {
-                        let g = shared.generation.load(Ordering::Acquire);
-                        if g != saved_gen && save_via(&tx, &streams, &replay).is_ok() {
-                            saved_gen = g;
+                        if let (Some(t), Some(every)) = (next_save, opts.save_every)
+                            && now >= t
+                        {
+                            let g = shared.generation.load(Ordering::Acquire);
+                            if g != saved_gen && save_via(&tx, &streams, &replay).is_ok() {
+                                saved_gen = g;
+                            }
+                            next_save = Some(now + every);
                         }
-                        next_save = Some(now + every);
                     }
-                }
-            })?
+                })?
         };
 
         Ok(Engine {
@@ -244,7 +279,9 @@ impl Engine {
     pub fn wait_replay(&self, timeout: Duration) -> bool {
         let (lock, cv) = &*self.replay;
         let guard = lock.lock().expect("replay lock");
-        let (guard, _) = cv.wait_timeout_while(guard, timeout, |n| *n > 0).expect("replay lock");
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |n| *n > 0)
+            .expect("replay lock");
         *guard == 0
     }
 
@@ -255,12 +292,20 @@ impl Engine {
     /// Flush pending events and write a snapshot. Returns its size in bytes.
     pub fn save(&self) -> Result<u64> {
         anyhow::ensure!(self.has_snapshot, "no snapshot path configured");
-        save_via(&self.tx, self.streams.as_ref().expect("running"), &self.replay)
+        save_via(
+            &self.tx,
+            self.streams.as_ref().expect("running"),
+            &self.replay,
+        )
     }
 
     /// Stop watching; save first when `save` is set and something changed.
     pub fn shutdown(mut self, save: bool) -> Result<()> {
-        let result = if save && self.has_snapshot && self.generation() > 0 { self.save().map(|_| ()) } else { Ok(()) };
+        let result = if save && self.has_snapshot && self.generation() > 0 {
+            self.save().map(|_| ())
+        } else {
+            Ok(())
+        };
         self.stop_threads();
         result
     }
@@ -299,7 +344,8 @@ fn save_via(tx: &Sender<Msg>, streams: &[Stream], replay: &Replay) -> Result<u64
         id
     });
     let (reply, rx) = mpsc::channel();
-    tx.send(Msg::Save { event_id, reply }).context("applier stopped")?;
+    tx.send(Msg::Save { event_id, reply })
+        .context("applier stopped")?;
     rx.recv().context("applier stopped")?
 }
 
@@ -359,7 +405,13 @@ impl Applier {
                     crawl.extend(self.roots.iter().map(|r| (r.clone(), true)));
                     continue;
                 }
-                if e.flags & (ev::MUST_SCAN_SUBDIRS | ev::USER_DROPPED | ev::KERNEL_DROPPED | ev::ROOT_CHANGED) != 0 {
+                if e.flags
+                    & (ev::MUST_SCAN_SUBDIRS
+                        | ev::USER_DROPPED
+                        | ev::KERNEL_DROPPED
+                        | ev::ROOT_CHANGED)
+                    != 0
+                {
                     crawl.push((e.path.clone(), true));
                     continue;
                 }
@@ -444,7 +496,9 @@ impl Applier {
         let target = match ix.lookup(&path) {
             Some(t) => t,
             None => {
-                let (Some(parent), Some(name)) = (path.parent().and_then(|p| ix.lookup(p)), path.file_name()) else {
+                let (Some(parent), Some(name)) =
+                    (path.parent().and_then(|p| ix.lookup(p)), path.file_name())
+                else {
                     return false;
                 };
                 use std::os::unix::ffi::OsStrExt;
@@ -456,7 +510,12 @@ impl Applier {
         let stats = ix.merge_subtree(target, &fresh, froot);
         let prefix = path.to_string_lossy().into_owned();
         ix.skipped.retain(|s| !Path::new(s).starts_with(&prefix));
-        ix.skipped.extend(report.skipped.iter().map(|p| p.to_string_lossy().into_owned()));
+        ix.skipped.extend(
+            report
+                .skipped
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
         drop(ix);
 
         let mut st = self.shared.status.lock().expect("status lock");
@@ -498,13 +557,18 @@ impl Applier {
 
 /// Bring the index entry for `path` in line with the disk.
 fn reconcile(ix: &mut Index, rules: &Rules, path: &Path, flags: u32) -> Outcome {
-    let Some((root, rest)) = ix.root_for(path) else { return Outcome::Nothing };
+    let Some((root, rest)) = ix.root_for(path) else {
+        return Outcome::Nothing;
+    };
     if rest.as_os_str().is_empty() || rules.blocks(Path::new(&root.path), path) {
         return Outcome::Nothing;
     }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => Meta::from_metadata(&m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
             return match ix.lookup(path) {
                 Some(i) => {
                     ix.remove(i);
@@ -515,7 +579,9 @@ fn reconcile(ix: &mut Index, rules: &Rules, path: &Path, flags: u32) -> Outcome 
         }
         Err(_) => return Outcome::Nothing,
     };
-    let (Some(parent_path), Some(given)) = (path.parent(), path.file_name()) else { return Outcome::Nothing };
+    let (Some(parent_path), Some(given)) = (path.parent(), path.file_name()) else {
+        return Outcome::Nothing;
+    };
     let Some(parent) = ix.lookup(parent_path).filter(|&p| ix.entry(p).is_dir()) else {
         return Outcome::Crawl(topmost_missing(ix, path));
     };
@@ -548,7 +614,11 @@ fn reconcile(ix: &mut Index, rules: &Rules, path: &Path, flags: u32) -> Outcome 
         }
         None => {
             ix.add_child(parent, &real, &meta);
-            if meta.is_dir { Outcome::Crawl(real_path) } else { Outcome::Added }
+            if meta.is_dir {
+                Outcome::Crawl(real_path)
+            } else {
+                Outcome::Added
+            }
         }
     }
 }
@@ -634,7 +704,10 @@ mod tests {
         assert_eq!(real_name(&p).as_deref(), Some(&b"MixedCase.TXT"[..]));
         // On a case-insensitive volume a differently-cased path still resolves.
         if tmp.path().join("mixedcase.txt").exists() {
-            assert_eq!(real_name(&tmp.path().join("mixedcase.txt")).as_deref(), Some(&b"MixedCase.TXT"[..]));
+            assert_eq!(
+                real_name(&tmp.path().join("mixedcase.txt")).as_deref(),
+                Some(&b"MixedCase.TXT"[..])
+            );
         }
         assert!(real_name(&tmp.path().join("missing")).is_none());
     }
@@ -647,6 +720,9 @@ mod tests {
             (PathBuf::from("/a/b/c"), true),
             (PathBuf::from("/ab"), false),
         ];
-        assert_eq!(prune_nested(v), vec![(PathBuf::from("/a"), true), (PathBuf::from("/ab"), false)]);
+        assert_eq!(
+            prune_nested(v),
+            vec![(PathBuf::from("/a"), true), (PathBuf::from("/ab"), false)]
+        );
     }
 }

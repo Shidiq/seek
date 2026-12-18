@@ -40,12 +40,21 @@ fn local(ts: i64) -> Tm {
         libc::localtime_r(&t, &mut tm);
         tm
     };
-    Tm { year: tm.tm_year + 1900, yday: tm.tm_yday, mon: tm.tm_mon, mday: tm.tm_mday, hour: tm.tm_hour, min: tm.tm_min }
+    Tm {
+        year: tm.tm_year + 1900,
+        yday: tm.tm_yday,
+        mon: tm.tm_mon,
+        mday: tm.tm_mday,
+        hour: tm.tm_hour,
+        min: tm.tm_min,
+    }
 }
 
 /// "14:05" today, "Dec 18" this year, "2024-05-13" otherwise.
 pub fn date(mtime: u32, now: i64) -> String {
-    const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let (t, n) = (local(mtime as i64), local(now));
     if t.year == n.year && t.yday == n.yday {
         format!("{:02}:{:02}", t.hour, t.min)
@@ -118,9 +127,18 @@ mod tests {
         assert_eq!(folder("/Users/me", h), "~");
         assert_eq!(folder("/Users/me/code", h), "~/code");
         assert_eq!(folder("/Users/meow", h), "/Users/meow");
-        assert_eq!(folder("/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Desktop", h), "iCloud:/Desktop");
         assert_eq!(
-            folder("/Users/me/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/x", h),
+            folder(
+                "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Desktop",
+                h
+            ),
+            "iCloud:/Desktop"
+        );
+        assert_eq!(
+            folder(
+                "/Users/me/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/x",
+                h
+            ),
             "GoogleDrive:/My Drive/x"
         );
     }

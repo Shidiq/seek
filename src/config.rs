@@ -36,9 +36,18 @@ impl Default for Config {
             ],
             // `.Encrypted` and `.tmp` are Google Drive for desktop internals: staging
             // files and duplicates of folders already under "My Drive".
-            exclude_names: [".git", "node_modules", ".venv", "__pycache__", "target", ".Trash", ".Encrypted", ".tmp"]
-                .map(String::from)
-                .to_vec(),
+            exclude_names: [
+                ".git",
+                "node_modules",
+                ".venv",
+                "__pycache__",
+                "target",
+                ".Trash",
+                ".Encrypted",
+                ".tmp",
+            ]
+            .map(String::from)
+            .to_vec(),
             exclude_paths: vec!["~/Library".into(), "/System".into()],
             cloud_rescan_minutes: 10,
             crawl_threads: 0,
@@ -53,9 +62,13 @@ impl Config {
 
     /// Load from `path` (or the default path). A missing file gives the defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(Self::default_path);
+        let path = path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(Self::default_path);
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -129,7 +142,9 @@ impl Rules {
 
     /// Would a crawl starting at `from` be stopped before reaching `to`?
     pub fn blocks(&self, from: &Path, to: &Path) -> bool {
-        let Ok(rel) = to.strip_prefix(from) else { return true };
+        let Ok(rel) = to.strip_prefix(from) else {
+            return true;
+        };
         let mut cur = from.to_path_buf();
         for comp in rel.components() {
             cur.push(comp);
@@ -176,7 +191,8 @@ mod tests {
 
     #[test]
     fn parses_partial_toml() {
-        let c: Config = toml::from_str("roots = [\"~\", \"/Applications\"]\ncloud_rescan_minutes = 5").unwrap();
+        let c: Config =
+            toml::from_str("roots = [\"~\", \"/Applications\"]\ncloud_rescan_minutes = 5").unwrap();
         assert_eq!(c.roots.len(), 2);
         assert_eq!(c.cloud_rescan_minutes, 5);
         assert!(c.exclude_names.contains(&".git".to_string()));

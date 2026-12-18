@@ -66,7 +66,10 @@ impl Stream {
         latency_s: f64,
         handler: impl Fn(Vec<Event>) + Send + Sync + 'static,
     ) -> Result<Stream> {
-        let cf_paths: Vec<CFString> = paths.iter().map(|p| CFString::new(&p.to_string_lossy())).collect();
+        let cf_paths: Vec<CFString> = paths
+            .iter()
+            .map(|p| CFString::new(&p.to_string_lossy()))
+            .collect();
         let cf_paths = CFArray::from_CFTypes(&cf_paths);
         let handler: Box<Handler> = Box::new(Box::new(handler));
         let ctx = sys::FSEventStreamContext {
@@ -101,8 +104,11 @@ impl Stream {
         // SAFETY: `raw` is a fresh, valid stream; the queue outlives it (dropped after).
         unsafe {
             if !exclude.is_empty() {
-                let ex: Vec<CFString> =
-                    exclude.iter().take(8).map(|p| CFString::new(&p.to_string_lossy())).collect();
+                let ex: Vec<CFString> = exclude
+                    .iter()
+                    .take(8)
+                    .map(|p| CFString::new(&p.to_string_lossy()))
+                    .collect();
                 let ex = CFArray::from_CFTypes(&ex);
                 sys::FSEventStreamSetExclusionPaths(raw, ex.as_concrete_TypeRef());
             }
@@ -163,7 +169,9 @@ extern "C" fn callback(
     let events = (0..n)
         .map(|i| Event {
             // SAFETY: each entry is a valid NUL-terminated string for the callback's duration.
-            path: PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(paths[i]) }.to_bytes())),
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(
+                unsafe { CStr::from_ptr(paths[i]) }.to_bytes(),
+            )),
             flags: flags[i],
             id: ids[i],
         })
@@ -230,7 +238,9 @@ mod tests {
         let mut seen = false;
         while !seen && Instant::now() < deadline {
             if let Ok(batch) = rx.recv_timeout(Duration::from_millis(200)) {
-                seen = batch.iter().any(|e| e.path == f && e.flags & flag::ITEM_CREATED != 0);
+                seen = batch
+                    .iter()
+                    .any(|e| e.path == f && e.flags & flag::ITEM_CREATED != 0);
             }
         }
         drop(s);
@@ -246,9 +256,15 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         std::thread::sleep(Duration::from_millis(300)); // let fseventsd record it
         let (tx, rx) = mpsc::channel();
-        let _s = Stream::start(std::slice::from_ref(&root), &[], Some(since), 0.05, move |b| {
-            let _ = tx.send(b);
-        })
+        let _s = Stream::start(
+            std::slice::from_ref(&root),
+            &[],
+            Some(since),
+            0.05,
+            move |b| {
+                let _ = tx.send(b);
+            },
+        )
         .unwrap();
         let (mut saw_file, mut done) = (false, false);
         let deadline = Instant::now() + Duration::from_secs(5);

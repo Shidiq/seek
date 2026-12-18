@@ -54,9 +54,31 @@ mod tests {
     fn roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let mut ix = Index::new();
-        let r = ix.add_root(Path::new("/r"), &Meta { is_dir: true, ..Default::default() }, false);
-        let a = ix.add_child(r, b"a", &Meta { is_dir: true, ..Default::default() });
-        ix.add_child(a, b"f.txt", &Meta { size: 9, dataless: true, ..Default::default() });
+        let r = ix.add_root(
+            Path::new("/r"),
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let a = ix.add_child(
+            r,
+            b"a",
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+        );
+        ix.add_child(
+            a,
+            b"f.txt",
+            &Meta {
+                size: 9,
+                dataless: true,
+                ..Default::default()
+            },
+        );
         ix.event_id = 1234;
         ix.skipped = vec!["/r/private".into()];
         let p = dir.path().join("i.rkyv");

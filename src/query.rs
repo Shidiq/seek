@@ -18,13 +18,22 @@ pub enum Kind {
     /// Lowercase extensions without the dot.
     Ext(Vec<String>),
     /// Substring of the full path. `ignore_case` when the term has no uppercase.
-    Path { term: String, ignore_case: bool },
+    Path {
+        term: String,
+        ignore_case: bool,
+    },
     Folder,
     File,
     /// mtime in `[since, until)`, Unix seconds.
-    Modified { since: i64, until: i64 },
+    Modified {
+        since: i64,
+        until: i64,
+    },
     /// size in `[min, max]` bytes (files only).
-    Size { min: u64, max: u64 },
+    Size {
+        min: u64,
+        max: u64,
+    },
     Cloud,
 }
 
@@ -43,7 +52,9 @@ pub struct Query {
     pub errors: Vec<String>,
 }
 
-const PREFIXES: [&str; 8] = ["ext:", "path:", "folder:", "file:", "dir:", "dm:", "size:", "cloud:"];
+const PREFIXES: [&str; 8] = [
+    "ext:", "path:", "folder:", "file:", "dir:", "dm:", "size:", "cloud:",
+];
 
 /// Parse `raw` against the clock `now` (Unix seconds; used by `dm:`).
 pub fn parse(raw: &str, now: i64) -> Query {
@@ -75,7 +86,11 @@ pub fn parse(raw: &str, now: i64) -> Query {
             }
             "ext:" => Ok(parse_ext(value)),
             "path:" => Ok((!value.is_empty()).then(|| Kind::Path {
-                term: if value.chars().any(char::is_uppercase) { value.to_string() } else { value.to_lowercase() },
+                term: if value.chars().any(char::is_uppercase) {
+                    value.to_string()
+                } else {
+                    value.to_lowercase()
+                },
                 ignore_case: !value.chars().any(char::is_uppercase),
             })),
             "size:" => parse_size(value).map_err(|e| format!("size:{value}: {e}")),
@@ -104,7 +119,9 @@ fn parse_ext(v: &str) -> Option<Kind> {
 
 fn parse_bytes(s: &str) -> Result<u64, String> {
     let s = s.trim().to_ascii_lowercase();
-    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let n: f64 = num.parse().map_err(|_| format!("bad number {num:?}"))?;
     let mult: u64 = match unit {
@@ -124,7 +141,11 @@ fn parse_size(v: &str) -> Result<Option<Kind>, String> {
     }
     if let Some((a, b)) = v.split_once("..") {
         let min = if a.is_empty() { 0 } else { parse_bytes(a)? };
-        let max = if b.is_empty() { u64::MAX } else { parse_bytes(b)? };
+        let max = if b.is_empty() {
+            u64::MAX
+        } else {
+            parse_bytes(b)?
+        };
         return Ok(Some(Kind::Size { min, max }));
     }
     let (op, rest) = [">=", "<=", ">", "<", "="]
@@ -220,14 +241,21 @@ pub fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     if !needle.is_ascii() {
-        return String::from_utf8_lossy(hay).to_lowercase().contains(std::str::from_utf8(needle).unwrap_or(""));
+        return String::from_utf8_lossy(hay)
+            .to_lowercase()
+            .contains(std::str::from_utf8(needle).unwrap_or(""));
     }
     let (first, upper) = (needle[0], needle[0].to_ascii_uppercase());
-    hay.windows(needle.len()).any(|w| (w[0] == first || w[0] == upper) && w.eq_ignore_ascii_case(needle))
+    hay.windows(needle.len())
+        .any(|w| (w[0] == first || w[0] == upper) && w.eq_ignore_ascii_case(needle))
 }
 
 fn contains(hay: &[u8], term: &str, ignore_case: bool) -> bool {
-    if ignore_case { contains_ci(hay, term.as_bytes()) } else { memchr::memmem::find(hay, term.as_bytes()).is_some() }
+    if ignore_case {
+        contains_ci(hay, term.as_bytes())
+    } else {
+        memchr::memmem::find(hay, term.as_bytes()).is_some()
+    }
 }
 
 /// Filters prepared against one state of the index (path filters need a pass over
@@ -244,11 +272,16 @@ impl<'a> Prepared<'a> {
             .iter()
             .map(|f| match &f.kind {
                 // A term without '/' is inside the path iff it is inside one component.
-                Kind::Path { term, ignore_case } if !term.contains('/') => Some(ancestor_mask(ix, term, *ignore_case)),
+                Kind::Path { term, ignore_case } if !term.contains('/') => {
+                    Some(ancestor_mask(ix, term, *ignore_case))
+                }
                 _ => None,
             })
             .collect();
-        Prepared { filters, path_masks }
+        Prepared {
+            filters,
+            path_masks,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -279,7 +312,9 @@ impl<'a> Prepared<'a> {
 }
 
 fn has_ext(name: &[u8], exts: &[String]) -> bool {
-    let Some(dot) = name.iter().rposition(|&b| b == b'.') else { return false };
+    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
     let ext = &name[dot + 1..];
     dot > 0 && exts.iter().any(|x| ext.eq_ignore_ascii_case(x.as_bytes()))
 }
@@ -345,7 +380,10 @@ mod tests {
     const NOW: i64 = 1_766_050_000; // 2025-12-18
 
     fn f(kind: Kind) -> Filter {
-        Filter { kind, negate: false }
+        Filter {
+            kind,
+            negate: false,
+        }
     }
 
     #[test]
@@ -360,13 +398,28 @@ mod tests {
         let q = parse("ext:PDF spert", NOW);
         assert_eq!(q.filters, vec![f(Kind::Ext(vec!["pdf".into()]))]);
         assert_eq!(q.fuzzy, "spert");
-        assert_eq!(parse("ext:py;.ipynb", NOW).filters, vec![f(Kind::Ext(vec!["py".into(), "ipynb".into()]))]);
+        assert_eq!(
+            parse("ext:py;.ipynb", NOW).filters,
+            vec![f(Kind::Ext(vec!["py".into(), "ipynb".into()]))]
+        );
         assert_eq!(parse("folder:", NOW).filters, vec![f(Kind::Folder)]);
         assert_eq!(parse("dir:", NOW).filters, vec![f(Kind::Folder)]);
         let q = parse("folder:spert", NOW);
-        assert_eq!((q.filters, q.fuzzy.as_str()), (vec![f(Kind::Folder)], "spert"));
-        assert_eq!(parse("file: cloud:", NOW).filters, vec![f(Kind::File), f(Kind::Cloud)]);
-        assert_eq!(parse("!ext:pdf", NOW).filters, vec![Filter { kind: Kind::Ext(vec!["pdf".into()]), negate: true }]);
+        assert_eq!(
+            (q.filters, q.fuzzy.as_str()),
+            (vec![f(Kind::Folder)], "spert")
+        );
+        assert_eq!(
+            parse("file: cloud:", NOW).filters,
+            vec![f(Kind::File), f(Kind::Cloud)]
+        );
+        assert_eq!(
+            parse("!ext:pdf", NOW).filters,
+            vec![Filter {
+                kind: Kind::Ext(vec!["pdf".into()]),
+                negate: true
+            }]
+        );
         // Incomplete while typing: ignored, no error.
         let q = parse("ext: x", NOW);
         assert!(q.filters.is_empty() && q.errors.is_empty());
@@ -376,22 +429,52 @@ mod tests {
     fn path_smart_case() {
         assert_eq!(
             parse("path:Spert", NOW).filters,
-            vec![f(Kind::Path { term: "Spert".into(), ignore_case: false })]
+            vec![f(Kind::Path {
+                term: "Spert".into(),
+                ignore_case: false
+            })]
         );
         assert_eq!(
             parse("path:spert/fig", NOW).filters,
-            vec![f(Kind::Path { term: "spert/fig".into(), ignore_case: true })]
+            vec![f(Kind::Path {
+                term: "spert/fig".into(),
+                ignore_case: true
+            })]
         );
     }
 
     #[test]
     fn sizes() {
         let s = |v: &str| parse(&format!("size:{v}"), NOW).filters[0].kind.clone();
-        assert_eq!(s(">100mb"), Kind::Size { min: 100 * (1 << 20) + 1, max: u64::MAX });
-        assert_eq!(s(">=1k"), Kind::Size { min: 1024, max: u64::MAX });
+        assert_eq!(
+            s(">100mb"),
+            Kind::Size {
+                min: 100 * (1 << 20) + 1,
+                max: u64::MAX
+            }
+        );
+        assert_eq!(
+            s(">=1k"),
+            Kind::Size {
+                min: 1024,
+                max: u64::MAX
+            }
+        );
         assert_eq!(s("<=2KB"), Kind::Size { min: 0, max: 2048 });
-        assert_eq!(s("1.5g"), Kind::Size { min: 1_610_612_736, max: u64::MAX });
-        assert_eq!(s("1mb..1gb"), Kind::Size { min: 1 << 20, max: 1 << 30 });
+        assert_eq!(
+            s("1.5g"),
+            Kind::Size {
+                min: 1_610_612_736,
+                max: u64::MAX
+            }
+        );
+        assert_eq!(
+            s("1mb..1gb"),
+            Kind::Size {
+                min: 1 << 20,
+                max: 1 << 30
+            }
+        );
         assert_eq!(s("..10"), Kind::Size { min: 0, max: 10 });
         assert_eq!(s("=0"), Kind::Size { min: 0, max: 0 });
         let q = parse("size:>12parsecs", NOW);
@@ -425,19 +508,37 @@ mod tests {
 
     fn sample() -> Index {
         let mut ix = Index::new();
-        let d = Meta { is_dir: true, ..Default::default() };
+        let d = Meta {
+            is_dir: true,
+            ..Default::default()
+        };
         ix.add_root(Path::new("/Users/me"), &d, false);
-        let file = |size, mtime, dataless| Meta { size, mtime, dataless, ..Default::default() };
+        let file = |size, mtime, dataless| Meta {
+            size,
+            mtime,
+            dataless,
+            ..Default::default()
+        };
         for (p, m) in [
             ("Projects/", d),
             ("Projects/SPERT/", d),
-            ("Projects/SPERT/report.pdf", file(5 << 20, NOW as u32 - 3600, false)),
+            (
+                "Projects/SPERT/report.pdf",
+                file(5 << 20, NOW as u32 - 3600, false),
+            ),
             ("Projects/SPERT/fig/", d),
-            ("Projects/SPERT/fig/plot.png", file(200 << 10, NOW as u32 - 10 * 86400, true)),
-            ("Projects/other.pdf", file(10, NOW as u32 - 400 * 86400, false)),
+            (
+                "Projects/SPERT/fig/plot.png",
+                file(200 << 10, NOW as u32 - 10 * 86400, true),
+            ),
+            (
+                "Projects/other.pdf",
+                file(10, NOW as u32 - 400 * 86400, false),
+            ),
             ("notes.PDF.txt", file(1, NOW as u32, false)),
         ] {
-            ix.upsert_path(&Path::new("/Users/me").join(p.trim_end_matches('/')), &m).unwrap();
+            ix.upsert_path(&Path::new("/Users/me").join(p.trim_end_matches('/')), &m)
+                .unwrap();
         }
         ix
     }
@@ -457,16 +558,37 @@ mod tests {
     #[test]
     fn filters_select_entries() {
         let ix = sample();
-        assert_eq!(hits(&ix, "ext:pdf"), vec!["Projects/SPERT/report.pdf", "Projects/other.pdf"]);
+        assert_eq!(
+            hits(&ix, "ext:pdf"),
+            vec!["Projects/SPERT/report.pdf", "Projects/other.pdf"]
+        );
         assert_eq!(hits(&ix, "ext:png;txt").len(), 2);
-        assert_eq!(hits(&ix, "path:spert ext:pdf"), vec!["Projects/SPERT/report.pdf"]);
-        assert_eq!(hits(&ix, "path:spert/fig file:"), vec!["Projects/SPERT/fig/plot.png"]);
-        assert_eq!(hits(&ix, "path:SPERT folder:"), vec!["Projects/SPERT", "Projects/SPERT/fig"]);
-        assert!(hits(&ix, "path:Spert").is_empty(), "uppercase term is case-sensitive");
+        assert_eq!(
+            hits(&ix, "path:spert ext:pdf"),
+            vec!["Projects/SPERT/report.pdf"]
+        );
+        assert_eq!(
+            hits(&ix, "path:spert/fig file:"),
+            vec!["Projects/SPERT/fig/plot.png"]
+        );
+        assert_eq!(
+            hits(&ix, "path:SPERT folder:"),
+            vec!["Projects/SPERT", "Projects/SPERT/fig"]
+        );
+        assert!(
+            hits(&ix, "path:Spert").is_empty(),
+            "uppercase term is case-sensitive"
+        );
         assert_eq!(hits(&ix, "path:users file:").len(), 4, "root path counts");
         assert_eq!(hits(&ix, "size:>1mb"), vec!["Projects/SPERT/report.pdf"]);
-        assert_eq!(hits(&ix, "dm:7d file:"), vec!["Projects/SPERT/report.pdf", "notes.PDF.txt"]);
-        assert_eq!(hits(&ix, "dm:1y file: !dm:7d"), vec!["Projects/SPERT/fig/plot.png"]);
+        assert_eq!(
+            hits(&ix, "dm:7d file:"),
+            vec!["Projects/SPERT/report.pdf", "notes.PDF.txt"]
+        );
+        assert_eq!(
+            hits(&ix, "dm:1y file: !dm:7d"),
+            vec!["Projects/SPERT/fig/plot.png"]
+        );
         assert_eq!(hits(&ix, "cloud:"), vec!["Projects/SPERT/fig/plot.png"]);
         assert_eq!(hits(&ix, "!path:projects").len(), 2, "root + notes");
     }
@@ -475,9 +597,25 @@ mod tests {
     fn ancestor_mask_handles_moved_entries() {
         let mut ix = sample();
         // Move SPERT under a folder created after it (child index < new parent index).
-        ix.upsert_path(Path::new("/Users/me/Archive"), &Meta { is_dir: true, ..Default::default() }).unwrap();
-        assert!(ix.rename_path(Path::new("/Users/me/Projects/SPERT"), Path::new("/Users/me/Archive/SPERT")));
-        assert_eq!(hits(&ix, "path:archive ext:pdf"), vec!["Archive/SPERT/report.pdf"]);
-        assert_eq!(hits(&ix, "path:projects ext:pdf"), vec!["Projects/other.pdf"]);
+        ix.upsert_path(
+            Path::new("/Users/me/Archive"),
+            &Meta {
+                is_dir: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ix.rename_path(
+            Path::new("/Users/me/Projects/SPERT"),
+            Path::new("/Users/me/Archive/SPERT")
+        ));
+        assert_eq!(
+            hits(&ix, "path:archive ext:pdf"),
+            vec!["Archive/SPERT/report.pdf"]
+        );
+        assert_eq!(
+            hits(&ix, "path:projects ext:pdf"),
+            vec!["Projects/other.pdf"]
+        );
     }
 }

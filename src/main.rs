@@ -9,10 +9,10 @@ use clap::{Parser, Subcommand};
 
 use seek::config::Config;
 use seek::crawl::{JwalkCrawler, build_index};
-use seek::index::Index;
-use seek::watch::{self, Engine, Options, Origin};
 use seek::fuzzy::{self, Sort};
+use seek::index::Index;
 use seek::snapshot;
+use seek::watch::{self, Engine, Options, Origin};
 
 #[derive(Parser)]
 #[command(name = "seek", version, about = "Instant file-name search for macOS")]
@@ -107,7 +107,11 @@ fn run() -> Result<()> {
             }
             other => anyhow::bail!("no integration for {other:?} yet (supported: fish)"),
         },
-        Some(Cmd::Bench { width, height, ref queries }) => bench_mode(&config, &snap, queries, width, height),
+        Some(Cmd::Bench {
+            width,
+            height,
+            ref queries,
+        }) => bench_mode(&config, &snap, queries, width, height),
         None if cli.print => print_mode(&cli, &config, &snap),
         None => ui_mode(&cli, &config, &snap),
     }
@@ -127,15 +131,23 @@ fn rebuild_index(config: &Config, snap: &Path) -> Result<Index> {
         t.elapsed().as_secs_f64() * 1e3
     );
     if !report.skipped.is_empty() {
-        eprintln!("seek: {} folders skipped — grant Full Disk Access to Ghostty", report.skipped.len());
+        eprintln!(
+            "seek: {} folders skipped — grant Full Disk Access to Ghostty",
+            report.skipped.len()
+        );
     }
     Ok(index)
 }
 
 fn load_or_build(config: &Config, snap: &Path) -> Result<Index> {
-    let (index, origin) = watch::load_or_build(config, snap, |root| eprintln!("  indexing {}", root.display()))?;
+    let (index, origin) = watch::load_or_build(config, snap, |root| {
+        eprintln!("  indexing {}", root.display())
+    })?;
     if let Origin::Built(why) = origin {
-        eprintln!("seek: built a new index ({why}): {} entries", group(index.len() as u64));
+        eprintln!(
+            "seek: built a new index ({why}): {} entries",
+            group(index.len() as u64)
+        );
     }
     Ok(index)
 }
@@ -164,7 +176,9 @@ fn print_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
     let t_replay = t1.elapsed();
 
     let (hits, entries, t_search) = {
-        let guard = engine.as_ref().map(|e| e.shared.index.read().expect("index lock"));
+        let guard = engine
+            .as_ref()
+            .map(|e| e.shared.index.read().expect("index lock"));
         let index: &Index = match &guard {
             Some(g) => g,
             None => owned.as_ref().expect("snapshot index"),
@@ -217,7 +231,11 @@ fn write_paths(cli: &Cli, index: &Index, hits: &[u32]) -> Result<()> {
         index.full_path_into(idx, &mut buf);
         buf.push(sep);
         if let Err(e) = out.write_all(&buf) {
-            return if e.kind() == io::ErrorKind::BrokenPipe { Ok(()) } else { Err(e.into()) };
+            return if e.kind() == io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(e.into())
+            };
         }
     }
     match out.flush() {
@@ -235,7 +253,11 @@ fn ui_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
     }
     if !session.latencies.is_empty() {
         if std::env::var("SEEK_TRACE").is_ok_and(|v| v == "v") {
-            let each: Vec<String> = session.latencies.iter().map(|l| format!("{l:.1}")).collect();
+            let each: Vec<String> = session
+                .latencies
+                .iter()
+                .map(|l| format!("{l:.1}"))
+                .collect();
             eprintln!("seek: per keystroke ms: {}", each.join(" "));
         }
         let mut v = session.latencies.clone();
@@ -252,7 +274,13 @@ fn ui_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
     action
 }
 
-fn bench_mode(config: &Config, snap: &Path, queries: &[String], width: u16, height: u16) -> Result<()> {
+fn bench_mode(
+    config: &Config,
+    snap: &Path,
+    queries: &[String],
+    width: u16,
+    height: u16,
+) -> Result<()> {
     let index = load_or_build(config, snap)?;
     let shared = Arc::new(seek::watch::Shared::new(index));
     let mut v = seek::tui::bench(shared, queries, width, height)?;
@@ -283,7 +311,15 @@ fn watch_mode(config: &Config, snap: &Path) -> Result<()> {
         let st = engine.shared.status.lock().expect("status lock");
         eprintln!(
             "seek: watching ({} entries); replay {} in {:.0} ms: {} events, +{} -{} ~{}, {} rescans",
-            group(engine.shared.index.read().expect("index lock").counts().live as u64),
+            group(
+                engine
+                    .shared
+                    .index
+                    .read()
+                    .expect("index lock")
+                    .counts()
+                    .live as u64
+            ),
             if replayed { "done" } else { "still running" },
             t0.elapsed().as_secs_f64() * 1e3,
             st.events,
@@ -316,10 +352,17 @@ fn print_stats(snap: &Path) -> Result<()> {
     let c = index.counts();
     let snap_bytes = std::fs::metadata(snap).map_or(0, |m| m.len());
     let entries_b = index.entries.capacity() * std::mem::size_of::<seek::index::Entry>();
-    println!("entries        {} live ({} deleted)", group(c.live as u64), group(c.deleted as u64));
+    println!(
+        "entries        {} live ({} deleted)",
+        group(c.live as u64),
+        group(c.deleted as u64)
+    );
     println!("  folders      {}", group(c.dirs as u64));
     println!("  files        {}", group(c.files as u64));
-    println!("  cloud ☁      {} placeholders (dataless)", group(c.dataless as u64));
+    println!(
+        "  cloud ☁      {} placeholders (dataless)",
+        group(c.dataless as u64)
+    );
     println!("names          {} unique", group(index.names.len() as u64));
     println!(
         "index RAM      {} (entries {}, names {})",
@@ -327,8 +370,15 @@ fn print_stats(snap: &Path) -> Result<()> {
         mb(entries_b as u64),
         mb(index.names.heap_bytes() as u64)
     );
-    println!("peak RSS       {} (this process, after loading)", mb(peak_rss()));
-    println!("snapshot       {} at {} (loaded in {load_ms:.0} ms)", mb(snap_bytes), snap.display());
+    println!(
+        "peak RSS       {} (this process, after loading)",
+        mb(peak_rss())
+    );
+    println!(
+        "snapshot       {} at {} (loaded in {load_ms:.0} ms)",
+        mb(snap_bytes),
+        snap.display()
+    );
     println!(
         "built          {} ago, crawl took {:.2}s",
         ago(seek::now_unix().saturating_sub(index.built_unix)),
@@ -342,7 +392,10 @@ fn print_stats(snap: &Path) -> Result<()> {
     if index.skipped.is_empty() {
         println!("skipped        none");
     } else {
-        println!("skipped        {} folders — grant Full Disk Access to Ghostty", index.skipped.len());
+        println!(
+            "skipped        {} folders — grant Full Disk Access to Ghostty",
+            index.skipped.len()
+        );
         for p in index.skipped.iter().take(20) {
             println!("  {p}");
         }

@@ -57,7 +57,10 @@ fn index_follows_create_rename_delete() {
     let cfg = config_for(&root);
     let (ix, _) = build_index(&cfg, &JwalkCrawler::new(2), |_| {});
     let engine = Engine::start(&cfg, ix, opts(None)).unwrap();
-    assert!(engine.wait_replay(Duration::from_secs(5)), "replay finished");
+    assert!(
+        engine.wait_replay(Duration::from_secs(5)),
+        "replay finished"
+    );
     let mut worst = Duration::ZERO;
 
     // Create a file.
@@ -74,7 +77,9 @@ fn index_follows_create_rename_delete() {
     // Rename.
     let b = root.join("docs/b.txt");
     fs::rename(&a, &b).unwrap();
-    worst = worst.max(eventually(&engine, "rename file", |ix| has(ix, &b) && !has(ix, &a)));
+    worst = worst.max(eventually(&engine, "rename file", |ix| {
+        has(ix, &b) && !has(ix, &a)
+    }));
 
     // Case-only rename on a case-insensitive volume.
     let b_upper = root.join("docs/B.TXT");
@@ -104,7 +109,9 @@ fn index_follows_create_rename_delete() {
     fs::write(outside.path().join("pkg/src/lib.rs"), b"").unwrap();
     fs::rename(outside.path().join("pkg"), root.join("pkg")).unwrap();
     let lib = root.join("pkg/src/lib.rs");
-    worst = worst.max(eventually(&engine, "move in from outside", |ix| has(ix, &lib)));
+    worst = worst.max(eventually(&engine, "move in from outside", |ix| {
+        has(ix, &lib)
+    }));
 
     // Delete a file and a folder tree.
     fs::remove_file(&b_upper).unwrap();
@@ -117,8 +124,13 @@ fn index_follows_create_rename_delete() {
     fs::create_dir_all(root.join("app/node_modules/dep")).unwrap();
     fs::write(root.join("app/node_modules/dep/i.js"), b"").unwrap();
     fs::write(root.join("app/marker"), b"").unwrap();
-    worst = worst.max(eventually(&engine, "marker after excluded", |ix| has(ix, &root.join("app/marker"))));
-    assert!(!has(&engine.shared.index.read().unwrap(), &root.join("app/node_modules")));
+    worst = worst.max(eventually(&engine, "marker after excluded", |ix| {
+        has(ix, &root.join("app/marker"))
+    }));
+    assert!(!has(
+        &engine.shared.index.read().unwrap(),
+        &root.join("app/node_modules")
+    ));
 
     eprintln!("slowest change took {worst:?}");
     engine.shutdown(false).unwrap();
@@ -150,12 +162,24 @@ fn resume_replays_changes_made_while_stopped() {
     // Second session: load the snapshot and replay from the saved id.
     let ix = seek::snapshot::load(&snap).unwrap();
     assert_eq!(ix.event_id, saved_id);
-    assert!(ix.lookup(&watched.join("gone.txt")).is_some(), "snapshot predates the changes");
+    assert!(
+        ix.lookup(&watched.join("gone.txt")).is_some(),
+        "snapshot predates the changes"
+    );
     let engine = Engine::start(&cfg, ix, opts(Some(snap.clone()))).unwrap();
-    assert!(engine.wait_replay(Duration::from_secs(5)), "history replay finished");
+    assert!(
+        engine.wait_replay(Duration::from_secs(5)),
+        "history replay finished"
+    );
     let ix = engine.shared.index.read().unwrap();
-    assert!(ix.lookup(&watched.join("while-away.txt")).is_some(), "replay added the new file");
-    assert!(ix.lookup(&watched.join("gone.txt")).is_none(), "replay removed the deleted file");
+    assert!(
+        ix.lookup(&watched.join("while-away.txt")).is_some(),
+        "replay added the new file"
+    );
+    assert!(
+        ix.lookup(&watched.join("gone.txt")).is_none(),
+        "replay removed the deleted file"
+    );
     drop(ix);
     engine.shutdown(false).unwrap();
 }

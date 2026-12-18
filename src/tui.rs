@@ -14,13 +14,13 @@ use anyhow::{Context, Result};
 use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use nucleo_matcher::{Matcher, Utf32Str};
+use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::Config;
@@ -74,7 +74,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(shared: Arc<Shared>, notify: Arc<dyn Fn() + Send + Sync>, building: Arc<AtomicBool>) -> App {
+    pub fn new(
+        shared: Arc<Shared>,
+        notify: Arc<dyn Fn() + Send + Sync>,
+        building: Arc<AtomicBool>,
+    ) -> App {
         let searcher = Searcher::new(Arc::clone(&shared), notify);
         App {
             shared,
@@ -111,7 +115,9 @@ impl App {
 
     /// Take finished results. True when the shown results changed.
     pub fn poll(&mut self) -> bool {
-        let Some(r) = self.searcher.poll() else { return false };
+        let Some(r) = self.searcher.poll() else {
+            return false;
+        };
         if r.seq <= self.results.seq {
             return false;
         }
@@ -164,7 +170,10 @@ impl App {
     }
 
     fn byte_at(&self, char_pos: usize) -> usize {
-        self.query.char_indices().nth(char_pos).map_or(self.query.len(), |(b, _)| b)
+        self.query
+            .char_indices()
+            .nth(char_pos)
+            .map_or(self.query.len(), |(b, _)| b)
     }
 
     pub fn insert(&mut self, c: char) {
@@ -207,11 +216,21 @@ impl App {
         if (idx as usize) >= ix.len() || !ix.entry(idx).is_live() {
             return None;
         }
-        Some((idx, PathBuf::from(ix.full_path(idx)), ix.entry(idx).is_dir()))
+        Some((
+            idx,
+            PathBuf::from(ix.full_path(idx)),
+            ix.entry(idx).is_dir(),
+        ))
     }
 
     /// Next live result position from `from` in direction `dir` (±1), at most `limit` steps.
-    fn valid_pos(results: &mut Results, ix: &Index, from: i64, dir: i64, limit: u32) -> Option<u32> {
+    fn valid_pos(
+        results: &mut Results,
+        ix: &Index,
+        from: i64,
+        dir: i64,
+        limit: u32,
+    ) -> Option<u32> {
         let n = results.len() as i64;
         let mut p = from;
         for _ in 0..limit {
@@ -251,11 +270,19 @@ impl App {
         match (k.code, ctrl) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => return Some(Exit::Quit),
             (KeyCode::Enter, _) => return self.selected_entry().map(|(_, p, _)| Exit::Open(p)),
-            (KeyCode::Char('o'), true) => return self.selected_entry().map(|(_, p, _)| Exit::Reveal(p)),
-            (KeyCode::Char('e'), true) => return self.selected_entry().map(|(_, p, _)| Exit::Edit(p)),
+            (KeyCode::Char('o'), true) => {
+                return self.selected_entry().map(|(_, p, _)| Exit::Reveal(p));
+            }
+            (KeyCode::Char('e'), true) => {
+                return self.selected_entry().map(|(_, p, _)| Exit::Edit(p));
+            }
             (KeyCode::Char('d'), true) => {
                 return self.selected_entry().map(|(_, p, is_dir)| {
-                    Exit::Cd(if is_dir { p } else { p.parent().map_or(p.clone(), Path::to_path_buf) })
+                    Exit::Cd(if is_dir {
+                        p
+                    } else {
+                        p.parent().map_or(p.clone(), Path::to_path_buf)
+                    })
                 });
             }
             (KeyCode::Char('y'), true) => self.copy_selected(),
@@ -267,7 +294,9 @@ impl App {
             }
             (KeyCode::Char('p'), true) => self.quick_look(),
             (KeyCode::Char(' '), false) if self.query.is_empty() => self.quick_look(),
-            (KeyCode::Up, _) | (KeyCode::Char('k'), true) | (KeyCode::BackTab, _) => self.move_by(-1),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), true) | (KeyCode::BackTab, _) => {
+                self.move_by(-1)
+            }
             (KeyCode::Down, _) | (KeyCode::Char('j'), true) | (KeyCode::Tab, _) => self.move_by(1),
             (KeyCode::PageUp, _) => self.move_by(-(self.list_height.max(2) as i64 - 1)),
             (KeyCode::PageDown, _) => self.move_by(self.list_height.max(2) as i64 - 1),
@@ -290,12 +319,17 @@ impl App {
     }
 
     fn copy_selected(&mut self) {
-        let Some((_, path, _)) = self.selected_entry() else { return };
+        let Some((_, path, _)) = self.selected_entry() else {
+            return;
+        };
         let res = Command::new("pbcopy")
             .stdin(Stdio::piped())
             .spawn()
             .and_then(|mut c| {
-                c.stdin.take().expect("piped").write_all(path.to_string_lossy().as_bytes())?;
+                c.stdin
+                    .take()
+                    .expect("piped")
+                    .write_all(path.to_string_lossy().as_bytes())?;
                 c.wait()
             });
         match res {
@@ -306,12 +340,22 @@ impl App {
     }
 
     fn quick_look(&mut self) {
-        let Some((idx, path, _)) = self.selected_entry() else { return };
+        let Some((idx, path, _)) = self.selected_entry() else {
+            return;
+        };
         if let Some(mut c) = self.preview.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let cloud = self.shared.index.read().expect("index lock").entry(idx).flags & flag::DATALESS != 0;
+        let cloud = self
+            .shared
+            .index
+            .read()
+            .expect("index lock")
+            .entry(idx)
+            .flags
+            & flag::DATALESS
+            != 0;
         match Command::new("qlmanage")
             .arg("-p")
             .arg(&path)
@@ -339,15 +383,23 @@ impl App {
 
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
-        let [top, list, bottom] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        let [top, list, bottom] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
         self.list_height = list.height as u32;
         self.now = crate::now_unix() as i64;
 
         let shared = Arc::clone(&self.shared);
         let ix = shared.index.read().expect("index lock");
         let matched = self.results.len() as u32;
-        let total = if self.building.load(Ordering::Relaxed) { ix.len() } else { self.results.live };
+        let total = if self.building.load(Ordering::Relaxed) {
+            ix.len()
+        } else {
+            self.results.live
+        };
 
         // Normalize selection onto a valid row, then scroll it into view.
         if let Some(p) = Self::valid_pos(&mut self.results, &ix, self.selected as i64, 1, 10_000)
@@ -385,20 +437,38 @@ impl App {
         let counter = if self.sort == Sort::Score {
             format!(" {}/{} ", group(matched as u64), group(total as u64))
         } else {
-            format!(" {}/{} · {} ", group(matched as u64), group(total as u64), self.sort.label())
+            format!(
+                " {}/{} · {} ",
+                group(matched as u64),
+                group(total as u64),
+                self.sort.label()
+            )
         };
         let prompt = Line::from(vec![
-            Span::styled("❯ ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "❯ ",
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(self.query.clone()),
         ]);
         f.render_widget(Paragraph::new(prompt), top);
         let cw = counter.width() as u16;
         if top.width > cw + 10 {
-            let r = Rect { x: top.x + top.width - cw, width: cw, ..top };
-            f.render_widget(Paragraph::new(Span::styled(counter, Style::new().fg(Color::DarkGray))), r);
+            let r = Rect {
+                x: top.x + top.width - cw,
+                width: cw,
+                ..top
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(counter, Style::new().fg(Color::DarkGray))),
+                r,
+            );
         }
         let before: String = self.query.chars().take(self.cursor).collect();
-        f.set_cursor_position(Position { x: top.x + 2 + before.width() as u16, y: top.y });
+        f.set_cursor_position(Position {
+            x: top.x + 2 + before.width() as u16,
+            y: top.y,
+        });
 
         // Rows.
         let mut indices = Vec::new();
@@ -407,13 +477,20 @@ impl App {
             let e = *ix.entry(idx);
             let name = String::from_utf8_lossy(ix.name(idx)).into_owned();
             indices.clear();
-            self.results.pattern.indices(Utf32Str::new(&name, &mut self.char_buf), &mut self.matcher, &mut indices);
+            self.results.pattern.indices(
+                Utf32Str::new(&name, &mut self.char_buf),
+                &mut self.matcher,
+                &mut indices,
+            );
             indices.sort_unstable();
             indices.dedup();
             let parent_path = if e.parent == crate::index::NONE {
                 // A root: show the folder that contains it.
                 let full = ix.full_path(idx);
-                Path::new(&full).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                Path::new(&full)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             } else {
                 ix.full_path_into(e.parent, &mut path_buf);
                 String::from_utf8_lossy(&path_buf).into_owned()
@@ -432,7 +509,11 @@ impl App {
                 date: view::date(e.mtime, self.now),
                 selected,
             });
-            let r = Rect { y: list.y + i as u16, height: 1, ..list };
+            let r = Rect {
+                y: list.y + i as u16,
+                height: 1,
+                ..list
+            };
             f.render_widget(Paragraph::new(line), r);
         }
 
@@ -443,10 +524,16 @@ impl App {
         if let Some((m, at, err)) = &self.message
             && at.elapsed() < Duration::from_secs(4)
         {
-            left.push(Span::styled(m.clone(), Style::new().fg(if *err { Color::Red } else { Color::Green })));
+            left.push(Span::styled(
+                m.clone(),
+                Style::new().fg(if *err { Color::Red } else { Color::Green }),
+            ));
         }
         if left.is_empty() && !self.results.errors.is_empty() {
-            left.push(Span::styled(self.results.errors.join("; "), Style::new().fg(Color::Red)));
+            left.push(Span::styled(
+                self.results.errors.join("; "),
+                Style::new().fg(Color::Red),
+            ));
         }
         if left.is_empty() {
             if self.building.load(Ordering::Relaxed) {
@@ -465,8 +552,15 @@ impl App {
         let hints = " ⏎ open  ^O reveal  ^Y copy  ^E edit  ^P look  ^D cd  ^S sort  esc ";
         let hw = hints.width() as u16;
         if bottom.width > hw + 50 {
-            let r = Rect { x: bottom.x + bottom.width - hw, width: hw, ..bottom };
-            f.render_widget(Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))), r);
+            let r = Rect {
+                x: bottom.x + bottom.width - hw,
+                width: hw,
+                ..bottom
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
+                r,
+            );
         }
     }
 }
@@ -485,7 +579,11 @@ struct RowSpec<'a> {
 }
 
 fn row_line(r: &RowSpec) -> Line<'static> {
-    let base = if r.selected { Style::new().bg(Color::Rgb(45, 50, 62)) } else { Style::new() };
+    let base = if r.selected {
+        Style::new().bg(Color::Rgb(45, 50, 62))
+    } else {
+        Style::new()
+    };
     let marker = if r.dataless {
         "☁ "
     } else if r.symlink {
@@ -495,14 +593,26 @@ fn row_line(r: &RowSpec) -> Line<'static> {
     } else {
         "  "
     };
-    let right = if r.width >= 70 { format!(" {:>7}  {:>10}", r.size, r.date) } else { String::new() };
+    let right = if r.width >= 70 {
+        format!(" {:>7}  {:>10}", r.size, r.date)
+    } else {
+        String::new()
+    };
     let left_w = r.width.saturating_sub(right.width() + 2);
 
     let mut spans = vec![Span::styled(
         marker,
-        base.fg(if r.dataless { Color::LightBlue } else { Color::DarkGray }),
+        base.fg(if r.dataless {
+            Color::LightBlue
+        } else {
+            Color::DarkGray
+        }),
     )];
-    let name_style = if r.is_dir { base.fg(Color::Blue).add_modifier(Modifier::BOLD) } else { base };
+    let name_style = if r.is_dir {
+        base.fg(Color::Blue).add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
     let hl = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
     let mut used = 0;
     let mut chunk = String::new();
@@ -514,7 +624,10 @@ fn row_line(r: &RowSpec) -> Line<'static> {
         }
         let is_hl = r.highlights.binary_search(&(ci as u32)).is_ok();
         if is_hl != chunk_hl && !chunk.is_empty() {
-            spans.push(Span::styled(std::mem::take(&mut chunk), if chunk_hl { hl } else { name_style }));
+            spans.push(Span::styled(
+                std::mem::take(&mut chunk),
+                if chunk_hl { hl } else { name_style },
+            ));
         }
         chunk_hl = is_hl;
         chunk.push(c);
@@ -573,7 +686,8 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
     let shared = match watch::load_valid(config, snap) {
         Ok(index) => {
             let shared = Arc::new(Shared::new(index));
-            *engine.lock().expect("engine lock") = Some(Engine::start_shared(config, Arc::clone(&shared), opts)?);
+            *engine.lock().expect("engine lock") =
+                Some(Engine::start_shared(config, Arc::clone(&shared), opts)?);
             shared
         }
         Err(_) => {
@@ -581,17 +695,24 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
             // results into the UI as they are found.
             let shared = Arc::new(Shared::new(Index::new()));
             building.store(true, Ordering::Relaxed);
-            let (cfg, sh, eng, b, snap) =
-                (config.clone(), Arc::clone(&shared), Arc::clone(&engine), Arc::clone(&building), snap.to_path_buf());
-            std::thread::Builder::new().name("seek-build".into()).spawn(move || {
-                let crawler = JwalkCrawler::new(cfg.crawl_threads);
-                build_shared(&cfg, &crawler, &sh.index, |_| {});
-                let _ = crate::snapshot::save(&sh.index.read().expect("index lock"), &snap);
-                if let Ok(e) = Engine::start_shared(&cfg, sh, opts) {
-                    *eng.lock().expect("engine lock") = Some(e);
-                }
-                b.store(false, Ordering::Relaxed);
-            })?;
+            let (cfg, sh, eng, b, snap) = (
+                config.clone(),
+                Arc::clone(&shared),
+                Arc::clone(&engine),
+                Arc::clone(&building),
+                snap.to_path_buf(),
+            );
+            std::thread::Builder::new()
+                .name("seek-build".into())
+                .spawn(move || {
+                    let crawler = JwalkCrawler::new(cfg.crawl_threads);
+                    build_shared(&cfg, &crawler, &sh.index, |_| {});
+                    let _ = crate::snapshot::save(&sh.index.read().expect("index lock"), &snap);
+                    if let Ok(e) = Engine::start_shared(&cfg, sh, opts) {
+                        *eng.lock().expect("engine lock") = Some(e);
+                    }
+                    b.store(false, Ordering::Relaxed);
+                })?;
             shared
         }
     };
@@ -617,21 +738,23 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
     let stop_input = Arc::new(AtomicBool::new(false));
     let input = {
         let (tx, stop) = (tx.clone(), Arc::clone(&stop_input));
-        std::thread::Builder::new().name("seek-input".into()).spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok(true) = event::poll(Duration::from_millis(50)) {
-                    match event::read() {
-                        Ok(CEvent::Key(k)) => {
-                            let _ = tx.send(Ev::Key(k));
+        std::thread::Builder::new()
+            .name("seek-input".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(true) = event::poll(Duration::from_millis(50)) {
+                        match event::read() {
+                            Ok(CEvent::Key(k)) => {
+                                let _ = tx.send(Ev::Key(k));
+                            }
+                            Ok(CEvent::Resize(..)) => {
+                                let _ = tx.send(Ev::Redraw);
+                            }
+                            _ => {}
                         }
-                        Ok(CEvent::Resize(..)) => {
-                            let _ = tx.send(Ev::Redraw);
-                        }
-                        _ => {}
                     }
                 }
-            }
-        })?
+            })?
     };
 
     let trace = std::env::var_os("SEEK_TRACE").is_some();
@@ -655,7 +778,10 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
             Err(RecvTimeoutError::Disconnected) => break Exit::Quit,
         };
         // Apply every queued event before rendering, so fast typing renders once.
-        for ev in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        for ev in first
+            .into_iter()
+            .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+        {
             dirty = true;
             match ev {
                 Ev::Key(k) => {
@@ -670,7 +796,11 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
         }
         let t_poll = Instant::now();
         let changed = app.poll();
-        app.refresh_if_stale(Duration::from_millis(if building.load(Ordering::Relaxed) { 200 } else { 300 }));
+        app.refresh_if_stale(Duration::from_millis(if building.load(Ordering::Relaxed) {
+            200
+        } else {
+            300
+        }));
         let t_draw = Instant::now();
         let matching = app.matching();
         if dirty || changed || building.load(Ordering::Relaxed) {
@@ -691,8 +821,15 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
             spent = (0.0, 0.0);
             key_at = None;
         }
-        busy = matching || key_at.is_some() || building.load(Ordering::Relaxed) || app.message.is_some();
-        if app.message.as_ref().is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(5)) {
+        busy = matching
+            || key_at.is_some()
+            || building.load(Ordering::Relaxed)
+            || app.message.is_some();
+        if app
+            .message
+            .as_ref()
+            .is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(5))
+        {
             app.message = None;
         }
     };
@@ -703,10 +840,17 @@ pub fn run(config: &Config, snap: &Path, initial_query: &str) -> Result<Session>
     drop(term);
     drop(_guard);
     if std::env::var("SEEK_TRACE").is_ok_and(|v| v == "v") {
-        let b: Vec<String> = breakdown.iter().map(|(m, d)| format!("{m:.0}+{d:.0}")).collect();
+        let b: Vec<String> = breakdown
+            .iter()
+            .map(|(m, d)| format!("{m:.0}+{d:.0}"))
+            .collect();
         eprintln!("seek: poll+draw ms: {}", b.join(" "));
     }
-    Ok(Session { exit, engine, latencies })
+    Ok(Session {
+        exit,
+        engine,
+        latencies,
+    })
 }
 
 fn draw<B: Backend>(term: &mut Terminal<B>, app: &mut App) -> Result<()>
@@ -737,7 +881,10 @@ pub fn perform(exit: &Exit) -> Result<()> {
             let mut parts = editor.split_whitespace();
             let prog = parts.next().unwrap_or("hx");
             // stdout may be captured (e.g. `cd (seek)`): give the editor the terminal.
-            let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+            let tty = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")?;
             let status = Command::new(prog)
                 .args(parts)
                 .arg(p)
@@ -754,14 +901,22 @@ pub fn perform(exit: &Exit) -> Result<()> {
 
 fn run_quiet(cmd: &mut Command) -> Result<()> {
     let out = cmd.stdin(Stdio::null()).output()?;
-    anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    anyhow::ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
 }
 
 /// Headless keystroke benchmark: type each query one character at a time, wait for
 /// the search, render into an off-screen buffer. Returns per-keystroke ms.
 pub fn bench(shared: Arc<Shared>, queries: &[String], width: u16, height: u16) -> Result<Vec<f64>> {
-    let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
+    let mut app = App::new(
+        Arc::clone(&shared),
+        Arc::new(|| {}),
+        Arc::new(AtomicBool::new(false)),
+    );
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
     let mut out = Vec::new();
     for q in queries {
@@ -774,7 +929,11 @@ pub fn bench(shared: Arc<Shared>, queries: &[String], width: u16, height: u16) -
             term.draw(|f| app.draw(f))?;
             out.push(t0.elapsed().as_secs_f64() * 1e3);
         }
-        eprintln!("bench: {q:?} → {} matches ({:.1} ms search)", app.results.len(), app.results.elapsed.as_secs_f64() * 1e3);
+        eprintln!(
+            "bench: {q:?} → {} matches ({:.1} ms search)",
+            app.results.len(),
+            app.results.elapsed.as_secs_f64() * 1e3
+        );
     }
     Ok(out)
 }
@@ -791,14 +950,30 @@ mod tests {
 
     fn app_with(paths: &[&str]) -> (App, Arc<Shared>) {
         let mut ix = Index::new();
-        let dir = Meta { is_dir: true, ..Default::default() };
+        let dir = Meta {
+            is_dir: true,
+            ..Default::default()
+        };
         ix.add_root(Path::new("/r"), &dir, false);
         for p in paths {
-            let m = if p.ends_with('/') { dir } else { Meta { size: 10, mtime: 1_700_000_000, ..Default::default() } };
-            ix.upsert_path(&Path::new("/r").join(p.trim_end_matches('/')), &m).unwrap();
+            let m = if p.ends_with('/') {
+                dir
+            } else {
+                Meta {
+                    size: 10,
+                    mtime: 1_700_000_000,
+                    ..Default::default()
+                }
+            };
+            ix.upsert_path(&Path::new("/r").join(p.trim_end_matches('/')), &m)
+                .unwrap();
         }
         let shared = Arc::new(Shared::new(ix));
-        let mut app = App::new(Arc::clone(&shared), Arc::new(|| {}), Arc::new(AtomicBool::new(false)));
+        let mut app = App::new(
+            Arc::clone(&shared),
+            Arc::new(|| {}),
+            Arc::new(AtomicBool::new(false)),
+        );
         app.set_query("");
         assert!(app.settle(Duration::from_secs(5)));
         (app, shared)
@@ -806,7 +981,10 @@ mod tests {
 
     fn type_str(app: &mut App, s: &str) {
         for c in s.chars() {
-            assert!(app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE)).is_none());
+            assert!(
+                app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+                    .is_none()
+            );
         }
         assert!(app.settle(Duration::from_secs(5)));
     }
@@ -816,14 +994,24 @@ mod tests {
         term.draw(|f| app.draw(f)).unwrap();
         let buf = term.backend().buffer().clone();
         (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
     #[test]
     fn typing_filters_and_actions_target_selection() {
-        let (mut app, _sh) = app_with(&["docs/", "docs/report.pdf", "code/", "code/main.rs", "code/notes.md"]);
+        let (mut app, _sh) = app_with(&[
+            "docs/",
+            "docs/report.pdf",
+            "code/",
+            "code/main.rs",
+            "code/notes.md",
+        ]);
         type_str(&mut app, "report");
         let s = screen(&mut app);
         assert!(s.contains("❯ report"), "{s}");
@@ -833,14 +1021,20 @@ mod tests {
             app.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             Some(Exit::Cd(PathBuf::from("/r/docs")))
         );
-        assert_eq!(app.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), Some(Exit::Open(PathBuf::from("/r/docs/report.pdf"))));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Exit::Open(PathBuf::from("/r/docs/report.pdf")))
+        );
 
         // Ctrl-U clears, Ctrl-W deletes a word, Esc quits.
         app.on_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_str(&mut app, "code main");
         app.on_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(app.query, "code ");
-        assert_eq!(app.on_key(key(KeyCode::Esc, KeyModifiers::NONE)), Some(Exit::Quit));
+        assert_eq!(
+            app.on_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(Exit::Quit)
+        );
     }
 
     #[test]
@@ -848,7 +1042,10 @@ mod tests {
         let (mut app, sh) = app_with(&["a/", "a/keep.txt", "a/drop.txt"]);
         type_str(&mut app, "txt");
         assert!(screen(&mut app).contains("drop.txt"));
-        sh.index.write().unwrap().remove_path(Path::new("/r/a/drop.txt"));
+        sh.index
+            .write()
+            .unwrap()
+            .remove_path(Path::new("/r/a/drop.txt"));
         let s = screen(&mut app);
         assert!(!s.contains("drop.txt") && s.contains("keep.txt"), "{s}");
         // Ctrl-D on a folder gives the folder itself.
@@ -857,7 +1054,14 @@ mod tests {
         assert!(app.settle(Duration::from_secs(5)));
         let _ = screen(&mut app);
         let first = app.selected_entry().unwrap();
-        let want = if first.2 { first.1.clone() } else { first.1.parent().unwrap().to_path_buf() };
-        assert_eq!(app.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)), Some(Exit::Cd(want)));
+        let want = if first.2 {
+            first.1.clone()
+        } else {
+            first.1.parent().unwrap().to_path_buf()
+        };
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Some(Exit::Cd(want))
+        );
     }
 }
