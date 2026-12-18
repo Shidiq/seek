@@ -15,7 +15,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 pub const NONE: u32 = u32::MAX;
 
 /// Bumped whenever the on-disk layout changes.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// `SF_DATALESS` from `<sys/stat.h>`: file content lives in the cloud only.
 pub const SF_DATALESS: u32 = 0x4000_0000;
@@ -52,6 +52,15 @@ impl Entry {
     }
     pub fn is_dataless(&self) -> bool {
         self.flags & flag::DATALESS != 0
+    }
+    pub fn meta(&self) -> Meta {
+        Meta {
+            is_dir: self.is_dir(),
+            is_symlink: self.flags & flag::SYMLINK != 0,
+            dataless: self.is_dataless(),
+            size: self.size,
+            mtime: self.mtime,
+        }
     }
 }
 
@@ -176,6 +185,8 @@ pub struct RootInfo {
     /// Absolute path of the root folder.
     pub path: String,
     pub cloud: bool,
+    /// FSEvents database UUID of the root's volume when the index was built.
+    pub volume_uuid: Option<String>,
 }
 
 #[derive(Archive, Serialize, Deserialize, Default)]
@@ -193,6 +204,19 @@ pub struct Index {
     pub config_hash: u64,
     /// Folders that could not be read (TCC / permissions).
     pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MergeStats {
+    pub added: u64,
+    pub removed: u64,
+    pub updated: u64,
+}
+
+impl MergeStats {
+    pub fn changed(&self) -> bool {
+        self.added + self.removed + self.updated > 0
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -263,7 +287,12 @@ impl Index {
             flags: meta.flags() | flag::DIR,
             size: 0,
         });
-        self.roots.push(RootInfo { idx, path: path.to_string_lossy().into_owned(), cloud });
+        self.roots.push(RootInfo {
+            idx,
+            path: path.to_string_lossy().into_owned(),
+            cloud,
+            volume_uuid: None,
+        });
         idx
     }
 
@@ -340,8 +369,117 @@ impl Index {
         self.children(parent).find(|&c| self.name(c) == name)
     }
 
+    /// Like [`Index::find_child`], but ignoring case (APFS volumes are usually
+    /// case-insensitive, and FSEvents reports a path in whatever case it was used).
+    pub fn find_child_ci(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        self.find_child(parent, name).or_else(|| {
+            if name.is_ascii() {
+                self.children(parent).find(|&c| self.name(c).eq_ignore_ascii_case(name))
+            } else {
+                let want = String::from_utf8_lossy(name).to_lowercase();
+                self.children(parent).find(|&c| String::from_utf8_lossy(self.name(c)).to_lowercase() == want)
+            }
+        })
+    }
+
+    /// Overwrite an entry's metadata and flags (keeps its links and name).
+    pub fn set_meta(&mut self, idx: u32, meta: &Meta, extra_flags: u32) {
+        let e = &mut self.entries[idx as usize];
+        e.mtime = meta.mtime;
+        e.size = meta.size;
+        e.flags = meta.flags() | extra_flags;
+    }
+
+    /// Make the subtree under `idx` equal to the subtree under `src_idx` in `src` (a
+    /// fresh crawl of the same folder). Entries that still exist keep their index;
+    /// new ones are appended, missing ones are tombstoned.
+    pub fn merge_subtree(&mut self, idx: u32, src: &Index, src_idx: u32) -> MergeStats {
+        let mut stats = MergeStats::default();
+        let mut stack = vec![(idx, src_idx)];
+        while let Some((mi, si)) = stack.pop() {
+            let mut existing: std::collections::HashMap<Vec<u8>, u32> =
+                self.children(mi).map(|c| (self.name(c).to_vec(), c)).collect();
+            let mut child = src.entries[si as usize].first_child;
+            while child != NONE {
+                let ci = child;
+                let se = src.entries[ci as usize];
+                let name = src.name(ci);
+                child = se.next_sibling;
+                if !se.is_live() {
+                    continue;
+                }
+                let keep_flags = se.flags & flag::UNREADABLE;
+                let target = match existing.remove(name) {
+                    Some(mc) if self.entries[mc as usize].is_dir() == se.is_dir() => {
+                        if self.entries[mc as usize].meta() != se.meta() {
+                            stats.updated += 1;
+                        }
+                        self.set_meta(mc, &se.meta(), keep_flags);
+                        mc
+                    }
+                    other => {
+                        if let Some(mc) = other {
+                            self.remove(mc);
+                            stats.removed += 1;
+                        }
+                        stats.added += 1;
+                        let n = self.add_child(mi, name, &se.meta());
+                        self.entries[n as usize].flags |= keep_flags;
+                        n
+                    }
+                };
+                if se.is_dir() {
+                    stack.push((target, ci));
+                }
+            }
+            for (_, mc) in existing {
+                self.remove(mc);
+                stats.removed += 1;
+            }
+        }
+        stats
+    }
+
+    /// A copy with tombstones and unused names dropped. Entry indices change.
+    pub fn compacted(&self) -> Index {
+        let mut out = Index {
+            version: self.version,
+            event_id: self.event_id,
+            built_unix: self.built_unix,
+            crawl_ms: self.crawl_ms,
+            config_hash: self.config_hash,
+            skipped: self.skipped.clone(),
+            ..Index::default()
+        };
+        out.entries.reserve(self.entries.len());
+        for r in &self.roots {
+            if !self.entries[r.idx as usize].is_live() {
+                continue;
+            }
+            let e = self.entries[r.idx as usize];
+            let nr = out.add_root(Path::new(&r.path), &e.meta(), r.cloud);
+            out.entries[nr as usize].flags = e.flags;
+            out.roots.last_mut().expect("just pushed").volume_uuid = r.volume_uuid.clone();
+            // Preorder copy, so a fresh load iterates in crawl-like order.
+            let mut stack = vec![(r.idx, nr)];
+            while let Some((oi, ni)) = stack.pop() {
+                let kids: Vec<u32> = self.children(oi).collect();
+                for &k in kids.iter().rev() {
+                    let ke = self.entries[k as usize];
+                    let nk = out.add_child(ni, self.name(k), &ke.meta());
+                    out.entries[nk as usize].flags = ke.flags;
+                    if ke.is_dir() {
+                        stack.push((k, nk));
+                    }
+                }
+            }
+        }
+        out.names.drop_table();
+        out
+    }
+
     /// Root whose path is the longest prefix of `path`, plus the rest of `path`.
-    fn root_for<'p>(&self, path: &'p Path) -> Option<(&RootInfo, &'p Path)> {
+    pub fn root_for<'p>(&self, path: &'p Path) -> Option<(&RootInfo, &'p Path)> {
         self.roots
             .iter()
             .filter(|r| self.entries[r.idx as usize].is_live())
@@ -613,5 +751,59 @@ mod tests {
         assert_eq!(ix.full_path(f), "/Users/me/Library/CloudStorage/GoogleDrive/x.pdf");
         assert!(ix.entry(f).is_dataless());
         assert_eq!(ix.counts().dataless, 1);
+    }
+
+    fn build(spec: &[&str]) -> (Index, u32) {
+        // "d/" = folder, otherwise file; parents listed before children.
+        let mut ix = Index::new();
+        let root = ix.add_root(Path::new("/r"), &dir(), false);
+        for p in spec {
+            let is_dir = p.ends_with('/');
+            let path = Path::new("/r").join(p.trim_end_matches('/'));
+            let m = if is_dir { dir() } else { file(p.len() as u64) };
+            ix.upsert_path(&path, &m).unwrap();
+        }
+        (ix, root)
+    }
+
+    fn live_paths(ix: &Index) -> Vec<String> {
+        let mut v: Vec<String> =
+            (0..ix.len() as u32).filter(|&i| ix.entry(i).is_live()).map(|i| ix.full_path(i)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn merge_makes_trees_equal_and_keeps_ids() {
+        let (mut main, root) = build(&["a/", "a/keep.txt", "a/gone.txt", "b/", "b/x/", "b/x/y.txt", "swap"]);
+        let keep = main.lookup(Path::new("/r/a/keep.txt")).unwrap();
+        let (fresh, froot) = build(&["a/", "a/keep.txt", "a/new.txt", "b/", "swap/", "swap/in.txt", "c/", "c/d.txt"]);
+        let st = main.merge_subtree(root, &fresh, froot);
+        assert_eq!(live_paths(&main), live_paths(&fresh));
+        assert_eq!(main.lookup(Path::new("/r/a/keep.txt")), Some(keep), "unchanged entry keeps its id");
+        // removed: a/gone.txt, b/x (whole subtree counts once), file "swap" replaced by a folder.
+        assert_eq!((st.added, st.removed), (5, 3), "{st:?}");
+        // Merging again is a no-op.
+        let st2 = main.merge_subtree(root, &fresh, froot);
+        assert!(!st2.changed(), "{st2:?}");
+    }
+
+    #[test]
+    fn compacted_drops_tombstones() {
+        let (mut ix, _) = sample();
+        ix.remove_path(Path::new("/Users/me/code"));
+        let c = ix.compacted();
+        assert_eq!(c.counts().deleted, 0);
+        assert_eq!(c.len(), ix.counts().live);
+        assert_eq!(live_paths(&c), live_paths(&ix));
+        assert!(c.names.len() < ix.names.len());
+    }
+
+    #[test]
+    fn case_insensitive_child() {
+        let (ix, _) = sample();
+        let docs = ix.lookup(Path::new("/Users/me/Documents")).unwrap();
+        assert!(ix.find_child(docs, b"REPORT.PDF").is_none());
+        assert!(ix.find_child_ci(docs, b"REPORT.PDF").is_some());
     }
 }

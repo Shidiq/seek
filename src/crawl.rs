@@ -80,7 +80,11 @@ impl Crawler for JwalkCrawler {
             .skip_hidden(false)
             .follow_links(false)
             .sort(false)
-            .parallelism(Parallelism::RayonNewPool(self.threads))
+            .parallelism(if self.threads <= 1 {
+                Parallelism::Serial
+            } else {
+                Parallelism::RayonNewPool(self.threads)
+            })
             .process_read_dir(move |_depth, parent, _state, children| {
                 // Runs on worker threads: filter and lstat here so it happens in parallel.
                 children.retain_mut(|res| {
@@ -170,6 +174,9 @@ pub fn build_index(config: &Config, crawler: &dyn Crawler, mut progress: impl Fn
         progress(&root.path);
         let Ok(m) = std::fs::symlink_metadata(&root.path) else { continue };
         let ridx = index.add_root(&root.path, &Meta::from_metadata(&m), root.cloud);
+        if let Some(r) = index.roots.last_mut() {
+            r.volume_uuid = crate::fsevents::volume_uuid(&root.path);
+        }
         let r = crawler.crawl(&root.path, ridx, &rules, &mut index);
         report.entries += r.entries + 1;
         report.errors += r.errors;

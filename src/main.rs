@@ -1,6 +1,8 @@
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -8,6 +10,7 @@ use clap::{Parser, Subcommand};
 use seek::config::Config;
 use seek::crawl::{JwalkCrawler, build_index};
 use seek::index::Index;
+use seek::watch::{self, Engine, Options, Origin};
 use seek::{search, snapshot};
 
 #[derive(Parser)]
@@ -27,6 +30,9 @@ struct Cli {
     /// Report load / search timings on stderr
     #[arg(long)]
     timings: bool,
+    /// Search the snapshot as saved, without replaying changes since then
+    #[arg(long)]
+    no_update: bool,
     /// Config file (default ~/.config/seek/config.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -48,6 +54,8 @@ enum Cmd {
         #[arg(long)]
         stats: bool,
     },
+    /// Keep the index live in the foreground and log every change (Ctrl-C saves and exits)
+    Watch,
 }
 
 fn main() {
@@ -72,6 +80,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Watch) => watch_mode(&config, &snap),
         None if cli.print => print_mode(&cli, &config, &snap),
         None => {
             anyhow::bail!("the interactive UI arrives in phase 3; use `seek --print <query>` for now")
@@ -98,60 +107,126 @@ fn rebuild_index(config: &Config, snap: &Path) -> Result<Index> {
     Ok(index)
 }
 
-/// Load the snapshot, or build one when it is missing, corrupt, or from another config.
 fn load_or_build(config: &Config, snap: &Path) -> Result<Index> {
-    match snapshot::load(snap) {
-        Ok(ix) if ix.config_hash == config.index_hash() => Ok(ix),
-        Ok(_) => {
-            eprintln!("seek: config changed, rebuilding index");
-            rebuild_index(config, snap)
-        }
-        Err(e) => {
-            if snap.exists() {
-                eprintln!("seek: {e:#}; rebuilding");
-            }
-            rebuild_index(config, snap)
-        }
+    let (index, origin) = watch::load_or_build(config, snap, |root| eprintln!("  indexing {}", root.display()))?;
+    if let Origin::Built(why) = origin {
+        eprintln!("seek: built a new index ({why}): {} entries", group(index.len() as u64));
     }
+    Ok(index)
 }
 
 fn print_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
     let t0 = Instant::now();
     let index = load_or_build(config, snap)?;
     let t_load = t0.elapsed();
-    let t1 = Instant::now();
-    let hits = search::Simple::new(&cli.query).run(&index);
-    let t_search = t1.elapsed();
 
+    // Replay FSEvents since the snapshot so results reflect the disk right now.
+    let t1 = Instant::now();
+    let mut owned = None;
+    let engine = if cli.no_update {
+        owned = Some(index);
+        None
+    } else {
+        let mut opts = Options::from_config(config, Some(snap.to_path_buf()));
+        opts.save_every = None;
+        opts.cloud_rescan_every = None;
+        let e = Engine::start(config, index, opts)?;
+        if !e.wait_replay(Duration::from_secs(5)) {
+            eprintln!("seek: FSEvents replay is taking long; results may be stale");
+        }
+        Some(e)
+    };
+    let t_replay = t1.elapsed();
+
+    let (hits, entries, t_search) = {
+        let guard = engine.as_ref().map(|e| e.shared.index.read().expect("index lock"));
+        let index: &Index = match &guard {
+            Some(g) => g,
+            None => owned.as_ref().expect("snapshot index"),
+        };
+        let t2 = Instant::now();
+        let hits = search::Simple::new(&cli.query).run(index);
+        let t_search = t2.elapsed();
+        write_paths(cli, index, &hits)?;
+        (hits.len(), index.len(), t_search)
+    };
+
+    if let Some(e) = engine {
+        // Persist what the replay applied, so the next start replays less.
+        let stale = std::fs::metadata(snap)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(3600));
+        if e.generation() > 0 || stale {
+            e.save()?;
+        }
+        e.shutdown(false)?;
+    }
+    if cli.timings {
+        eprintln!(
+            "load {:.1} ms · replay {:.1} ms · search {:.1} ms · {} hits / {} entries · total {:.1} ms",
+            t_load.as_secs_f64() * 1e3,
+            t_replay.as_secs_f64() * 1e3,
+            t_search.as_secs_f64() * 1e3,
+            group(hits as u64),
+            group(entries as u64),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    Ok(())
+}
+
+fn write_paths(cli: &Cli, index: &Index, hits: &[u32]) -> Result<()> {
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 16, stdout.lock());
     let sep = if cli.null { b'\0' } else { b'\n' };
     let mut buf = Vec::with_capacity(256);
-    let limit = cli.limit.unwrap_or(usize::MAX);
-    for &idx in hits.iter().take(limit) {
+    for &idx in hits.iter().take(cli.limit.unwrap_or(usize::MAX)) {
         index.full_path_into(idx, &mut buf);
         buf.push(sep);
         if let Err(e) = out.write_all(&buf) {
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                return Ok(());
-            }
-            return Err(e.into());
+            return if e.kind() == io::ErrorKind::BrokenPipe { Ok(()) } else { Err(e.into()) };
         }
     }
     match out.flush() {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.into()),
-        _ => {}
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
     }
-    if cli.timings {
+}
+
+fn watch_mode(config: &Config, snap: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let index = load_or_build(config, snap)?;
+    let mut opts = Options::from_config(config, Some(snap.to_path_buf()));
+    opts.log_changes = true;
+    let engine = Engine::start(config, index, opts)?;
+    let replayed = engine.wait_replay(Duration::from_secs(30));
+    {
+        let st = engine.shared.status.lock().expect("status lock");
         eprintln!(
-            "load {:.1} ms · search {:.1} ms · {} hits / {} entries · total {:.1} ms",
-            t_load.as_secs_f64() * 1e3,
-            t_search.as_secs_f64() * 1e3,
-            group(hits.len() as u64),
-            group(index.len() as u64),
-            t0.elapsed().as_secs_f64() * 1e3
+            "seek: watching ({} entries); replay {} in {:.0} ms: {} events, +{} -{} ~{}, {} rescans",
+            group(engine.shared.index.read().expect("index lock").counts().live as u64),
+            if replayed { "done" } else { "still running" },
+            t0.elapsed().as_secs_f64() * 1e3,
+            st.events,
+            st.added,
+            st.removed,
+            st.updated,
+            st.rescans
         );
+        if let Some(err) = &st.last_error {
+            eprintln!("seek: {err}");
+        }
     }
+    let quit = Arc::new(AtomicBool::new(false));
+    let q = Arc::clone(&quit);
+    ctrlc::set_handler(move || q.store(true, Ordering::Relaxed))?;
+    while !quit.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("seek: saving snapshot…");
+    let bytes = engine.save()?;
+    engine.shutdown(false)?;
+    eprintln!("seek: saved {}", mb(bytes));
     Ok(())
 }
 
