@@ -1,0 +1,235 @@
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use seek::config::Config;
+use seek::crawl::{JwalkCrawler, build_index};
+use seek::index::Index;
+use seek::{search, snapshot};
+
+#[derive(Parser)]
+#[command(name = "seek", version, about = "Instant file-name search for macOS")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    /// Print matching paths and exit (no UI)
+    #[arg(long)]
+    print: bool,
+    /// Separate printed paths with NUL instead of newline
+    #[arg(short = '0', long)]
+    null: bool,
+    /// Stop after N results
+    #[arg(short = 'n', long)]
+    limit: Option<usize>,
+    /// Report load / search timings on stderr
+    #[arg(long)]
+    timings: bool,
+    /// Config file (default ~/.config/seek/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Snapshot file (default ~/Library/Caches/seek/index.rkyv)
+    #[arg(long, global = true, hide = true)]
+    snapshot: Option<PathBuf>,
+    /// Search terms
+    query: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build or inspect the index
+    Index {
+        /// Crawl all roots from scratch and save a new snapshot
+        #[arg(long)]
+        rebuild: bool,
+        /// Show index statistics
+        #[arg(long)]
+        stats: bool,
+    },
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("seek: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let config = Config::load(cli.config.as_deref())?;
+    let snap = cli.snapshot.clone().unwrap_or_else(snapshot::default_path);
+
+    match cli.cmd {
+        Some(Cmd::Index { rebuild, stats }) => {
+            if rebuild || !stats {
+                rebuild_index(&config, &snap)?;
+            }
+            if stats {
+                print_stats(&snap)?;
+            }
+            Ok(())
+        }
+        None if cli.print => print_mode(&cli, &config, &snap),
+        None => {
+            anyhow::bail!("the interactive UI arrives in phase 3; use `seek --print <query>` for now")
+        }
+    }
+}
+
+fn rebuild_index(config: &Config, snap: &Path) -> Result<Index> {
+    let crawler = JwalkCrawler::new(config.crawl_threads);
+    eprintln!("seek: indexing with {} threads…", crawler.threads);
+    let (index, report) = build_index(config, &crawler, |root| eprintln!("  {}", root.display()));
+    let t = Instant::now();
+    let bytes = snapshot::save(&index, snap)?;
+    eprintln!(
+        "seek: {} entries in {:.2}s, snapshot {} written in {:.0} ms",
+        group(report.entries),
+        report.elapsed.as_secs_f64(),
+        mb(bytes),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    if !report.skipped.is_empty() {
+        eprintln!("seek: {} folders skipped — grant Full Disk Access to Ghostty", report.skipped.len());
+    }
+    Ok(index)
+}
+
+/// Load the snapshot, or build one when it is missing, corrupt, or from another config.
+fn load_or_build(config: &Config, snap: &Path) -> Result<Index> {
+    match snapshot::load(snap) {
+        Ok(ix) if ix.config_hash == config.index_hash() => Ok(ix),
+        Ok(_) => {
+            eprintln!("seek: config changed, rebuilding index");
+            rebuild_index(config, snap)
+        }
+        Err(e) => {
+            if snap.exists() {
+                eprintln!("seek: {e:#}; rebuilding");
+            }
+            rebuild_index(config, snap)
+        }
+    }
+}
+
+fn print_mode(cli: &Cli, config: &Config, snap: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let index = load_or_build(config, snap)?;
+    let t_load = t0.elapsed();
+    let t1 = Instant::now();
+    let hits = search::Simple::new(&cli.query).run(&index);
+    let t_search = t1.elapsed();
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 16, stdout.lock());
+    let sep = if cli.null { b'\0' } else { b'\n' };
+    let mut buf = Vec::with_capacity(256);
+    let limit = cli.limit.unwrap_or(usize::MAX);
+    for &idx in hits.iter().take(limit) {
+        index.full_path_into(idx, &mut buf);
+        buf.push(sep);
+        if let Err(e) = out.write_all(&buf) {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+    }
+    match out.flush() {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.into()),
+        _ => {}
+    }
+    if cli.timings {
+        eprintln!(
+            "load {:.1} ms · search {:.1} ms · {} hits / {} entries · total {:.1} ms",
+            t_load.as_secs_f64() * 1e3,
+            t_search.as_secs_f64() * 1e3,
+            group(hits.len() as u64),
+            group(index.len() as u64),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    Ok(())
+}
+
+fn print_stats(snap: &Path) -> Result<()> {
+    let t = Instant::now();
+    let index = snapshot::load(snap)?;
+    let load_ms = t.elapsed().as_secs_f64() * 1e3;
+    let c = index.counts();
+    let snap_bytes = std::fs::metadata(snap).map_or(0, |m| m.len());
+    let entries_b = index.entries.capacity() * std::mem::size_of::<seek::index::Entry>();
+    println!("entries        {} live ({} deleted)", group(c.live as u64), group(c.deleted as u64));
+    println!("  folders      {}", group(c.dirs as u64));
+    println!("  files        {}", group(c.files as u64));
+    println!("  cloud ☁      {} placeholders (dataless)", group(c.dataless as u64));
+    println!("names          {} unique", group(index.names.len() as u64));
+    println!(
+        "index RAM      {} (entries {}, names {})",
+        mb(index.heap_bytes() as u64),
+        mb(entries_b as u64),
+        mb(index.names.heap_bytes() as u64)
+    );
+    println!("peak RSS       {} (this process, after loading)", mb(peak_rss()));
+    println!("snapshot       {} at {} (loaded in {load_ms:.0} ms)", mb(snap_bytes), snap.display());
+    println!(
+        "built          {} ago, crawl took {:.2}s",
+        ago(seek::now_unix().saturating_sub(index.built_unix)),
+        index.crawl_ms as f64 / 1e3
+    );
+    println!("last event ID  {}", index.event_id);
+    println!("roots");
+    for r in &index.roots {
+        println!("  {}{}", r.path, if r.cloud { "  (cloud)" } else { "" });
+    }
+    if index.skipped.is_empty() {
+        println!("skipped        none");
+    } else {
+        println!("skipped        {} folders — grant Full Disk Access to Ghostty", index.skipped.len());
+        for p in index.skipped.iter().take(20) {
+            println!("  {p}");
+        }
+        if index.skipped.len() > 20 {
+            println!("  … {} more", index.skipped.len() - 20);
+        }
+    }
+    Ok(())
+}
+
+fn peak_rss() -> u64 {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: valid pointer to a zeroed rusage; RUSAGE_SELF is always allowed.
+    let ru = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr());
+        ru.assume_init()
+    };
+    ru.ru_maxrss as u64 // bytes on macOS
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
