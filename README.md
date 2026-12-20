@@ -183,6 +183,42 @@ seek daemon             # run it in the foreground instead (Ctrl-C saves and exi
 - A `seek` with a different config (`--config`) does not use a daemon that indexes
   another one; it says so and searches alone.
 
+## Menu-bar app (Spotlight style)
+
+`gui/` is a small native app (Swift, AppKit) that searches through the daemon: a
+hotkey opens a floating search panel, and the results come from the same index and
+query language as the terminal UI. It needs the daemon (`seek daemon install`); it
+reads no files itself, so it needs no Full Disk Access.
+
+```sh
+gui/bundle.sh             # builds gui/build/Seek.app (Xcode command line tools are enough)
+gui/bundle.sh --install   # also copies it to /Applications and starts it
+```
+
+| Key | Action |
+|-----|--------|
+| `Hyper+Space` (⌘⌃⌥⇧Space) | Show / hide the panel |
+| `↑` `↓`, `PgUp` `PgDn` | Move the selection |
+| `↵` / `⌘O` | Open |
+| `⌘↵` | Reveal in Finder |
+| `⌘Y` | Quick Look |
+| `⌘C` | Copy the selected files (paste into Finder) and their paths (paste as text) |
+| `⇥` / `⇧⇥`, `⌘1`–`⌘4` | Sort: relevance, date modified, size, name |
+| `Esc` | Clear the query, then close |
+
+Rows can be dragged into other apps. The menu-bar icon shows how many items are
+indexed and has *Open at Login* (works once the app is in /Applications).
+
+Change the hotkey (modifiers `cmd`, `opt`, `ctrl`, `shift`, or `hyper` for all four,
+plus a letter, digit or `space`), then quit and reopen Seek:
+
+```sh
+defaults write local.seek.app hotkey "opt+space"
+```
+
+`Seek.app/Contents/MacOS/Seek --selftest QUERY` runs one search through the daemon
+and prints it, to check the protocol without the UI.
+
 ## Commands
 
 ```sh
