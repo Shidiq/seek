@@ -289,3 +289,7 @@ percentiles;
 cargo test                    # unit + integration tests (includes live FSEvents tests)
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
